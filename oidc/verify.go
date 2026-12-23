@@ -212,14 +212,17 @@ func (p *Provider) fetchJWKSLocked(ctx context.Context) error {
 	if meta.JWKSURI == "" {
 		return fmt.Errorf("%w: the issuer advertises no jwks_uri", ErrIDToken)
 	}
+	// Members are decoded loosely: real issuers add non-string members (x5c is an
+	// array of certificates, for one), and a key set must not fail on those.
 	var doc struct {
-		Keys []map[string]string `json:"keys"`
+		Keys []map[string]any `json:"keys"`
 	}
 	if err := fetchJSON(ctx, p.cfg.HTTPClient, meta.JWKSURI, &doc, ErrIDToken); err != nil {
 		return err
 	}
 	keys := make([]jwkKey, 0, len(doc.Keys))
-	for _, raw := range doc.Keys {
+	for _, member := range doc.Keys {
+		raw := stringMembers(member)
 		kid := raw["kid"]
 		if kid == "" {
 			continue
@@ -398,4 +401,16 @@ func claimTime(claims map[string]any, key string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return time.Unix(int64(f), 0), true
+}
+
+// stringMembers keeps the string members of a JWK (kty, kid, n, e, crv, x, y, ...)
+// and drops the rest (x5c, key_ops, ...), which verification does not use.
+func stringMembers(m map[string]any) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		if s, ok := v.(string); ok {
+			out[k] = s
+		}
+	}
+	return out
 }
