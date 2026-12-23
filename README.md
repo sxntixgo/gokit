@@ -7,6 +7,7 @@ apps used to copy by hand, so a fix (or a security review) happens once.
 |---|---|
 | `oidc` | OpenID Connect sign-in: discovery, PKCE, state, code exchange, userinfo, optional ID-token verification |
 | `session` | Server-side sessions behind an opaque cookie or bearer token; `sqlstore` keeps them in Postgres/SQLite |
+| `audit` | Who signed in, from where, when sessions came and went — and what each user changed; `sqlaudit` keeps the trail in Postgres/SQLite |
 | `healthcheck` | The `healthcheck` subcommand Docker runs inside the container |
 | `env` | Reading settings from the environment |
 
@@ -81,6 +82,74 @@ for now := range time.Tick(time.Hour) {
 
 Writing your own store? `sessiontest.Conformance(t, newStore)` runs the suite any backend
 must pass.
+
+## audit — who did what, from where
+
+`session.Manager` records session life and death on its own once you hand it a sink; only
+sign-in outcomes need a line of app code, because only the login handler knows what was
+typed and whether it passed:
+
+```go
+tr := sqlaudit.New(db, sqlstore.Postgres, "audit_log") // any audit.Sink works — audit.NewSlog(nil) logs to your slog default instead
+m := session.New(session.Config{Store: st, Audit: tr, ClientIP: realIP}) // behind a proxy: your trusted-proxy answer
+
+// In the login handler, after checking the password (or the OIDC callback):
+ip, ua := audit.RequestInfo(r, realIP(r))
+onFail := func(reason string) {
+    audit.Activity(r.Context(), tr, audit.Event{Type: audit.SignInFailed, Login: form.Login,
+        IP: ip, UserAgent: ua, Reason: reason, Method: "password"}) // never returns an error: a dead trail must not block logins
+    http.Error(w, "wrong user or password", http.StatusUnauthorized)
+}
+s, err := users.ByLogin(r.Context(), form.Login)
+if err != nil { onFail("no_such_user"); return }
+if !users.CheckPassword(s.PasswordHash, form.Password) { onFail("bad_password"); return }
+token, sess, _ := m.Start(r.Context(), w, s.ID, "chrome on linux") // records session.start itself
+audit.Activity(r.Context(), tr, audit.Event{Type: audit.SignInOK, UserID: s.ID, Login: form.Login,
+    Method: "password", SessionID: sess.ID[:12], IP: ip, UserAgent: ua})
+_ = token
+```
+
+Events carry the session hash's first 12 chars — never a token — and cap themselves on the
+way in (login 254 chars, user-agent 256, `Detail` at most 8 keys of 200 chars). `Multi(sinkA,
+sinkB)` records to several sinks; every one runs even if an earlier one fails.
+
+What changes what: a middleware wrapper logs one `activity` event per mutating request —
+method, route pattern, status, who:
+
+```go
+h := audit.Middleware(audit.MiddlewareConfig{
+    Sink: tr,
+    Who: func(r *http.Request) (string, string, string) { // the middleware must not import session
+        s, ok := session.FromContext(r.Context())
+        if !ok {
+            return "", "", ""
+        }
+        return s.UserID, s.ID[:12], "cookie"
+    },
+    ClientIP: realIP,
+    Skip:     func(r *http.Request) bool { return r.URL.Path == "/healthz" },
+})(protected) // default records POST/PUT/PATCH/DELETE; reads stay out of the trail
+```
+
+Handlers add their own facts with `audit.Activity` (`Action: "task.delete"`,
+`Target: "task:123"`, a couple of `Detail` keys). Without a pattern the middleware guesses the
+route from the path (digit-only and UUID-like segments become `{id}`); routers that know the
+real pattern can supply it — for go-chi, `audit.RouteFromMux = func(r *http.Request) string {
+return chi.RouteContext(r.Context()).RoutePattern() }`.
+
+### audit/sqlaudit — the trail in Postgres or SQLite
+
+```go
+db.Exec(sqlaudit.Schema(sqlstore.Postgres, "audit_log")) // + indexes on (user_id, time), (target, time), (time)
+tr := sqlaudit.New(db, sqlstore.Postgres, "audit_log")   // same Dialect as session/sqlstore; SQLite works too
+
+recent := tr.ListUser(ctx, userID, []string{audit.SignInFailed}, 20) // newest first; types nil = all
+who   := tr.ListTarget(ctx, "task:123", 50)                          // who changed this?
+_, _ = tr.DeleteBefore(ctx, time.Now().AddDate(0, -6, 0))            // retention sweep (180 days is a sane default)
+```
+
+Writing your own sink against a database? `audittest.Conformance(t, newStore)` runs the
+suite (round trip, filters, limits, retention).
 
 ## healthcheck — the container's HEALTHCHECK command
 

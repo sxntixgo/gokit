@@ -23,6 +23,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/sxntixgo/gokit/audit"
 )
 
 // Field limits a Store must reject; see Store.Create and Store.SetData.
@@ -85,6 +87,17 @@ type Config struct {
 	TouchEvery  time.Duration    // default 1h: write LastSeen/ExpiresAt at most this often
 	AllowBearer bool             // also read "Authorization: Bearer <token>" (phone apps); cookie wins if both
 	Now         func() time.Time // tests; default time.Now
+
+	// Audit receives one event per session lifecycle step (start, rotate,
+	// sign-out, expiry) tagged with the session hash's first 12 chars — never
+	// a token. nil records nothing; a failing sink is logged by the audit
+	// package and never fails a request. Apps record sign-in events
+	// themselves: only they know what was typed and whether it passed.
+	Audit audit.Sink
+	// ClientIP answers "which IP made this request?" for the trail, behind
+	// proxies (e.g. from X-Forwarded-For after trusted-proxy checks).
+	// nil = the host part of RemoteAddr.
+	ClientIP func(*http.Request) string
 }
 
 // Manager wires a Store to cookies and bearer tokens. Safe for concurrent
@@ -149,6 +162,43 @@ func wellFormedToken(v string) bool {
 	return base64.RawURLEncoding.EncodeToString(b) == v // reject non-canonical encodings
 }
 
+// tokenMethod names how a request presented its session token, for
+// Event.Method: "cookie" or "bearer".
+func tokenMethod(fromCookie bool) string {
+	if fromCookie {
+		return "cookie"
+	}
+	return "bearer"
+}
+
+// shortID is the audit.Event.SessionID form of a stored session hash: enough
+// to correlate events, far short of mattering to an attacker (the full value
+// is a SHA-256 digest and never leaves here anyway).
+func shortID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+// record decorates an event with the request's IP and User-Agent (through
+// Config.ClientIP when set) and hands it to Config.Audit. A nil r means the
+// action had no request behind it (Start, EndUser). Errors never come back:
+// audit.Activity logs them.
+func (m *Manager) record(ctx context.Context, r *http.Request, e audit.Event) {
+	if m.cfg.Audit == nil {
+		return
+	}
+	if r != nil {
+		var ip string
+		if m.cfg.ClientIP != nil {
+			ip = m.cfg.ClientIP(r)
+		}
+		e.IP, e.UserAgent = audit.RequestInfo(r, ip)
+	}
+	audit.Activity(ctx, m.cfg.Audit, e)
+}
+
 // expiry is the next ExpiresAt for a session created at createdAt, seen at
 // now: IdleTTL ahead, never past AbsoluteTTL from creation.
 func (m *Manager) expiry(createdAt, now time.Time) time.Time {
@@ -197,7 +247,8 @@ func (m *Manager) clearCookie() *http.Cookie {
 // Start signs userID in on the named device: a fresh 32-byte token, a store
 // row (CreatedAt and LastSeen are now), and the Set-Cookie header. The token
 // is returned once and never again — the store only holds its hash. Pass it
-// to a phone app directly instead of relying on the cookie.
+// to a phone app directly instead of relying on the cookie. Records a
+// SessionStart event when Config.Audit is set.
 func (m *Manager) Start(ctx context.Context, w http.ResponseWriter, userID, device string) (string, Session, error) {
 	token, err := newToken()
 	if err != nil {
@@ -210,6 +261,7 @@ func (m *Manager) Start(ctx context.Context, w http.ResponseWriter, userID, devi
 		return "", Session{}, fmt.Errorf("session: creating session: %w", err)
 	}
 	http.SetCookie(w, m.cookie(token, m.cfg.IdleTTL))
+	m.record(ctx, nil, audit.Event{Type: audit.SessionStart, UserID: userID, SessionID: shortID(s.ID)})
 	return token, s, nil
 }
 
@@ -217,9 +269,10 @@ func (m *Manager) Start(ctx context.Context, w http.ResponseWriter, userID, devi
 // session: ErrNoSession for a missing or malformed token (the store is never
 // consulted), ErrNotFound for an unknown one, ErrExpired for an expired row —
 // which is deleted on the spot. Valid sessions slide their expiry forward per
-// TouchEvery; Rotate and End accept the same requests Load does.
+// TouchEvery; Rotate and End accept the same requests Load does. A row found
+// expired is recorded as SessionExpired before ErrExpired comes back.
 func (m *Manager) Load(r *http.Request) (Session, error) {
-	token, _ := m.token(r)
+	token, fromCookie := m.token(r)
 	if !wellFormedToken(token) {
 		return Session{}, ErrNoSession
 	}
@@ -232,6 +285,8 @@ func (m *Manager) Load(r *http.Request) (Session, error) {
 	// if a stale (or hand-written) row says otherwise.
 	if !now.Before(s.ExpiresAt) || !now.Before(s.CreatedAt.Add(m.cfg.AbsoluteTTL)) {
 		_ = m.cfg.Store.Delete(r.Context(), s.ID) // best effort; the sweep catches misses
+		m.record(r.Context(), r, audit.Event{Type: audit.SessionExpired, UserID: s.UserID,
+			Method: tokenMethod(fromCookie), SessionID: shortID(s.ID), Reason: "expired"})
 		return Session{}, fmt.Errorf("%w: session %s ended at %s", ErrExpired, s.ID, s.ExpiresAt.Format(time.RFC3339))
 	}
 	if now.Sub(s.LastSeen) >= m.cfg.TouchEvery {
@@ -270,6 +325,9 @@ func (m *Manager) Rotate(ctx context.Context, w http.ResponseWriter, r *http.Req
 		return "", Session{}, fmt.Errorf("session: deleting rotated session: %w", err)
 	}
 	http.SetCookie(w, m.cookie(token, m.cfg.IdleTTL))
+	_, fromCookie := m.token(r)
+	m.record(ctx, r, audit.Event{Type: audit.SessionRotate, UserID: old.UserID,
+		Method: tokenMethod(fromCookie), SessionID: shortID(old.ID)})
 	return token, s, nil
 }
 
@@ -280,7 +338,11 @@ func (m *Manager) End(ctx context.Context, w http.ResponseWriter, r *http.Reques
 	token, fromCookie := m.token(r)
 	var err error
 	if wellFormedToken(token) {
-		err = m.cfg.Store.Delete(ctx, HashToken(token))
+		id := HashToken(token)
+		err = m.cfg.Store.Delete(ctx, id)
+		if err == nil { // junk tokens stay unrecorded; a real one is a sign-out even if its row was already gone
+			m.record(ctx, r, audit.Event{Type: audit.SignOut, Method: tokenMethod(fromCookie), SessionID: shortID(id)})
+		}
 	}
 	if fromCookie { // always drop the cookie, even when the delete failed
 		http.SetCookie(w, m.clearCookie())
@@ -291,7 +353,11 @@ func (m *Manager) End(ctx context.Context, w http.ResponseWriter, r *http.Reques
 // EndUser signs userID out everywhere (password reset, compromised account)
 // and reports how many sessions died.
 func (m *Manager) EndUser(ctx context.Context, userID string) (int, error) {
-	return m.cfg.Store.DeleteUser(ctx, userID)
+	n, err := m.cfg.Store.DeleteUser(ctx, userID)
+	if err == nil { // worth a trail entry even when n is 0: the decision happened
+		m.record(ctx, nil, audit.Event{Type: audit.SignOutAll, UserID: userID})
+	}
+	return n, err
 }
 
 // ctxKey tags a Manager's session in a request context.
