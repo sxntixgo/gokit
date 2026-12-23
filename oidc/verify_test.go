@@ -282,3 +282,20 @@ func TestParseJWKRejectsWeakRSA(t *testing.T) {
 		t.Error("a 5-byte exponent was accepted")
 	}
 }
+
+// Real issuers (Authentik, Keycloak, ...) publish x5c as an array and sometimes
+// key_ops as a list: the key set must still load, and tokens must verify.
+func TestJWKSWithNonStringMembers(t *testing.T) {
+	f, p, k := verifyFixture(t, idpOptions{})
+	f.mu.Lock()
+	for _, jwk := range f.keys {
+		jwk["x5c"] = []string{"MIIBcertificate-base64"}
+		jwk["key_ops"] = []string{"verify"}
+		jwk["x5t#S256"] = "thumbprint"
+	}
+	f.mu.Unlock()
+	tok := signToken(t, "RS256", k.rsa1, "k-rsa", stdClaims(f.srv.URL))
+	if _, err := p.VerifyIDToken(context.Background(), tok, ""); err != nil {
+		t.Fatalf("a key set with x5c arrays must load: %v", err)
+	}
+}
