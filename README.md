@@ -60,3 +60,7 @@ debug, err := env.Bool(getenv, "DEBUG", false)        // 1/0 yes/no on/off, any 
 ttl, err := env.Duration(getenv, "CACHE_TTL", time.Hour)
 hosts := env.List(getenv, "ALLOWED_HOSTS")            // comma-separated, trimmed
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE).
