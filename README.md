@@ -8,6 +8,7 @@ apps used to copy by hand, so a fix (or a security review) happens once.
 | `oidc` | OpenID Connect sign-in: discovery, PKCE, state, code exchange, userinfo, optional ID-token verification |
 | `session` | Server-side sessions behind an opaque cookie or bearer token; `sqlstore` keeps them in Postgres/SQLite |
 | `audit` | Who signed in, from where, when sessions came and went — and what each user changed; `sqlaudit` keeps the trail in Postgres/SQLite |
+| `ssoconfig` | SSO settings an admin edits in-app (issuer, client, button label) with the secret sealed at rest; `sqlsso` keeps them in Postgres/SQLite |
 | `healthcheck` | The `healthcheck` subcommand Docker runs inside the container |
 | `env` | Reading settings from the environment |
 
@@ -150,6 +151,59 @@ _, _ = tr.DeleteBefore(ctx, time.Now().AddDate(0, -6, 0))            // retentio
 
 Writing your own sink against a database? `audittest.Conformance(t, newStore)` runs the
 suite (round trip, filters, limits, retention).
+
+## ssoconfig — SSO settings the admin edits in-app
+
+SSO fixed in environment variables means every issuer change needs a redeploy. `ssoconfig`
+keeps those settings in the database instead — which IdP, which client, what the button says
+— while env configuration keeps winning when present (`Config.Env.Issuer` set ⇒ `View().Source`
+is `"env"` and `Update` refuses with `ErrManagedByEnv`, so the admin screen shows reality):
+
+```go
+sealer, err := ssoconfig.NewSealer([]byte(appSecret)) // ≥ 32 bytes; derives the storage key
+store := sqlsso.New(db, sqlstore.Postgres, "sso_settings", sealer)
+mgr, err := ssoconfig.New(ctx, ssoconfig.Config{
+    Store: store, RedirectURL: "https://app.example.com/auth/sso/callback", Audit: tr,
+})
+// A changed app secret is not an error here: SSO starts off and mgr.View().SecretUnreadable
+// tells the admin page to ask for the client secret again.
+
+// The login page: lock-free reads, safe at any request rate while admins save.
+if p := mgr.Provider(); p != nil { // nil ⇒ no SSO yet; render only the password form
+    url, _ := p.AuthCodeURL(r.Context(), flow, oidc.ExtraParams{})
+    template(w, tmplLogin, page{SSOURL: url, ButtonLabel: mgr.ButtonLabel()})
+}
+
+// The admin screen: View never carries the secret — HasSecret says whether one is stored.
+if r.Method == http.MethodPost {
+    v, err := mgr.Update(r.Context(), sess.UserID, ssoconfig.Patch{ // pointer fields: nil = unchanged
+        Enabled: &on, Issuer: ptr(form.Issuer), ClientID: ptr(form.ClientID),
+        ClientSecret: secretOrNil(form.Secret), // nil keeps the stored one; "" is refused
+    })
+    // A failing *ValidationError names the field to highlight; errors wrapping
+    // oidc.ErrDiscovery mean the IdP answered nothing — and changed nothing:
+    // enabling probes discovery first, and a failed save keeps the working provider.
+}
+
+// mgr.Test(ctx, issuer) discovers without saving — wire it to a "check" button.
+```
+
+Every successful save audits one `sso.settings.changed` event whose `Detail["fields"]` lists
+the field *names* that changed — no value ever reaches the trail, only booleans and names
+there or in `View`. The client secret is sealed at rest by the Sealer (AES-256-GCM under a key
+derived from the app secret); rotate the app secret and the stored secret cannot be opened:
+`ssoconfig.New` still succeeds (password sign-in must keep working so an admin can get in),
+with SSO off and `View.SecretUnreadable` set until an admin saves a new client secret.
+
+### ssoconfig/sqlsso — one row in Postgres or SQLite
+
+```go
+db.Exec(sqlsso.Schema(sqlstore.Postgres, "sso_settings")) // same Dialect as session/sqlstore
+store := sqlsso.New(db, sqlstore.Postgres, "sso_settings", sealer) // secret sealed on Save
+```
+
+Writing your own store? `ssotest.Conformance(t, newStore)` runs the load/save contract a
+`Manager` relies on (fresh state, round trip, replace-on-save).
 
 ## healthcheck — the container's HEALTHCHECK command
 
