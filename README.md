@@ -9,6 +9,7 @@ apps used to copy by hand, so a fix (or a security review) happens once.
 | `session` | Server-side sessions behind an opaque cookie or bearer token; `sqlstore` keeps them in Postgres/SQLite |
 | `audit` | Who signed in, from where, when sessions came and went — and what each user changed; `sqlaudit` keeps the trail in Postgres/SQLite |
 | `ssoconfig` | SSO settings an admin edits in-app (issuer, client, button label) with the secret sealed at rest; `sqlsso` keeps them in Postgres/SQLite |
+| `setup` | First-run onboarding: create the first local admin in the browser, guarded by a one-time code printed to the log |
 | `healthcheck` | The `healthcheck` subcommand Docker runs inside the container |
 | `env` | Reading settings from the environment |
 
@@ -204,6 +205,42 @@ store := sqlsso.New(db, sqlstore.Postgres, "sso_settings", sealer) // secret sea
 
 Writing your own store? `ssotest.Conformance(t, newStore)` runs the load/save contract a
 `Manager` relies on (fresh state, round trip, replace-on-save).
+
+## setup — first-run admin
+
+A fresh install has no admin to sign in as and nobody who could create one. `setup` parks the app
+on its `/setup` page until someone with shell access reads the one-time code printed at startup and
+types it into the form next to a login and password:
+
+```go
+gate, err := setup.New(ctx, setup.Config{
+    Needed: func(ctx context.Context) (bool, error) { // the app's own query
+        var n int
+        err := db.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE is_admin`).Scan(&n)
+        return n == 0, err
+    },
+    Create: createFirstAdmin, // ONE transaction that re-checks "no admin" and returns setup.ErrDone if one appeared
+    Allow:  []string{"/static/", "/healthz"}, // still served while the gate is up
+})
+h := gate.Middleware(mux) // wrap the whole app
+mux.Handle("/setup", setupPage(gate)) // your own form; serve 404 once gate.Done()
+mux.HandleFunc("GET /api/setup/status", gate.HandleStatus)     // {"setup_required": true|false}
+mux.HandleFunc("POST /api/setup/complete", gate.HandleComplete) // {code,login,password} → 201 {"user_id"}
+```
+
+The code is twelve crypto-random Crockford-base32 characters shown as `XXXX-XXXX-XXXX`; it lives only
+in memory, reaches the log exactly once per generation (`setup: no admin yet — open /setup and enter
+code …`), and is compared case-insensitively in constant time. While pending the middleware answers
+503 `setup_required` under `/api/` — except its own two endpoints — and redirects page GETs 303 to
+`/setup`; once done it is a pass-through without a DB query, because completion sticks forever.
+
+Five wrong codes rotate the code (the line prints again for someone with shell access) and every
+attempt answers 429 for a minute; each miss audits `setup.bad_code`. Success audits `setup.completed`
+(UserID, Login, IP — the password appears in no event, error or log line), flips the status to false,
+and retires `/api/setup/complete` with a 404. Password rules are the app's: reject inside Create with
+an `*InputError` and its message reaches the browser as a 400; if another process created an admin
+meanwhile, Create returns `ErrDone` and the endpoint answers 409. An app that bootstraps its admin from
+env sees `Needed` false at startup — nothing is printed, nothing is blocked.
 
 ## healthcheck — the container's HEALTHCHECK command
 
