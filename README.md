@@ -242,6 +242,25 @@ an `*InputError` and its message reaches the browser as a 400; if another proces
 meanwhile, Create returns `ErrDone` and the endpoint answers 409. An app that bootstraps its admin from
 env sees `Needed` false at startup — nothing is printed, nothing is blocked.
 
+## rolemap — roles from Authentik groups
+
+The identity provider's groups claim decides who may sign in over SSO and with which role. The
+convention is `<app>-admins` → `admin`, `<app>-users` → `user`; rules are in priority order, so
+someone in both groups is an admin.
+
+```go
+m, err := rolemap.FromEnv("learn", os.Getenv) // LEARN_SSO_GROUPS="learn-admins=admin,learn-teachers=teacher,learn-users=student"
+// at the SSO callback, on every sign-in:
+role, err := m.Resolve(userinfo)
+if errors.Is(err, rolemap.ErrNoGroup) { /* refuse; err's text is safe to show */ }
+// create the account if it does not exist yet; set its role every time.
+```
+
+Membership is the invitation: the app creates the account on the first SSO sign-in, and
+leaving a group takes effect at the next sign-in. Local password accounts never pass through
+here. `<APP>_SSO_GROUPS_CLAIM` changes the claim (default `groups`); a malformed
+`<APP>_SSO_GROUPS` is an error at startup.
+
 ## healthcheck — the container's HEALTHCHECK command
 
 One-line probe so Docker reports the container unhealthy when the API stops answering:
