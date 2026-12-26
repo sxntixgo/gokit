@@ -156,9 +156,10 @@ suite (round trip, filters, limits, retention).
 ## ssoconfig — SSO settings the admin edits in-app
 
 SSO fixed in environment variables means every issuer change needs a redeploy. `ssoconfig`
-keeps those settings in the database instead — which IdP, which client, what the button says
-— while env configuration keeps winning when present (`Config.Env.Issuer` set ⇒ `View().Source`
-is `"env"` and `Update` refuses with `ErrManagedByEnv`, so the admin screen shows reality):
+keeps those settings in the database instead — which IdP, which client, what the button says.
+Env configuration (`Config.Env`) is the start: it is used, and `View().Source` is `"env"`, until
+an admin saves in the app; from then on the saved settings win. An app whose only door is SSO sets
+`Required` (it can't be turned off) and offers `EnvOnly` as the way back in after a bad save:
 
 ```go
 sealer, err := ssoconfig.NewSealer([]byte(appSecret)) // ≥ 32 bytes; derives the storage key
@@ -188,6 +189,9 @@ if r.Method == http.MethodPost {
 
 // mgr.Test(ctx, issuer) discovers without saving — wire it to a "check" button.
 ```
+
+An app with a JSON API gets those requests ready-made: `mgr.Handler(actor)` answers `GET` and
+`PUT` on one path and `POST` on `…/test`. It checks no permission: mount it behind the admin guard.
 
 Every successful save audits one `sso.settings.changed` event whose `Detail["fields"]` lists
 the field *names* that changed — no value ever reaches the trail, only booleans and names
