@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -57,7 +58,8 @@ type Local struct {
 	tries map[string][]time.Time
 	work  chan struct{} // hashing is slow on purpose: a few at a time
 
-	nobody func() string // a hash to compare with when there is no account
+	gate   atomic.Pointer[setup.Gate] // the first setup, see StartGate
+	nobody func() string              // a hash to compare with when there is no account
 }
 
 // NewLocal returns a Local over the Manager's own Store, which must be a LocalStore.

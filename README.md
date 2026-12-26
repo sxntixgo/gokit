@@ -332,5 +332,8 @@ local := accounts.NewLocal(m)
 a, err := local.SignIn(ctx, login, password, ip)      // ErrWrong, ErrTooMany, ErrWaiting, ErrOff
 a, err = local.Register(ctx, login, password, ip)     // waits for an admin
 a, err = local.FromSSO(ctx, subject, login, name, role) // at the SSO callback
-gate, err := setup.New(ctx, local.Setup())            // the first admin, while there is no other way in
+err = local.StartGate(ctx)                            // the first admin, while there is no other way in; again after SSO is turned off
+
+// Or let it serve /sign-in, /register and /setup itself; the app draws the page and starts the session:
+mux.Handle("/", local.Gated(local.Pages(accounts.PagesConfig{Render: draw, Start: startSession, SSOPath: "/auth/login"}), isHealthz))
 ```
