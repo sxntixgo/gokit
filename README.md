@@ -9,6 +9,7 @@ apps used to copy by hand, so a fix (or a security review) happens once.
 | `session` | Server-side sessions behind an opaque cookie or bearer token; `sqlstore` keeps them in Postgres/SQLite |
 | `audit` | Who signed in, from where, when sessions came and went — and what each user changed; `sqlaudit` keeps the trail in Postgres/SQLite |
 | `ssoconfig` | SSO settings an admin edits in-app (issuer, client, button label) with the secret sealed at rest; `sqlsso` keeps them in Postgres/SQLite |
+| `accounts` | Users and admins, accounts that wait for an admin, the registration switch; `Local` adds passwords and `sqlaccounts` keeps them in SQLite |
 | `setup` | First-run onboarding: create the first local admin in the browser, guarded by a one-time code printed to the log |
 | `healthcheck` | The `healthcheck` subcommand Docker runs inside the container |
 | `env` | Reading settings from the environment |
@@ -297,3 +298,42 @@ hosts := env.List(getenv, "ALLOWED_HOSTS")            // comma-separated, trimme
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+## accounts — who may use the app
+
+Every app has the same two roles, `user` and `admin`, and the same two ways in:
+
+- **With single sign-on**, the provider's groups decide who gets in and as what (`rolemap`), at
+  every sign-in. Nobody can register.
+- **Without it**, people register and wait until an admin accepts them. An admin can turn
+  registration off.
+
+An app with its own users table implements `accounts.Store` (check it with
+`accountstest.Conformance`), and asks before it creates or lets in an account:
+
+```go
+m := accounts.New(accounts.Config{Store: store, SSO: ssoIsOn, EndSessions: endAll, Audit: trail})
+
+if err := m.CanRegister(ctx); err != nil { /* ErrClosed or ErrClosedBySSO: show it */ }
+if err := accounts.MaySignIn(a.Status); err != nil { /* after the password was right: ErrWaiting or ErrOff */ }
+
+mux.Handle("/api/admin/accounts", adminOnly(m.Handler("/api/admin/accounts", whoAsks))) // and "/api/admin/accounts/"
+```
+
+Nobody changes their own account there, so an active admin always remains.
+
+An app that kept no passwords uses `sqlaccounts` for the table and `Local` for the rest:
+
+```go
+db.Exec(sqlaccounts.Schema("accounts")) // in a migration
+m := accounts.New(accounts.Config{Store: sqlaccounts.New(db, "accounts"), SSO: ssoIsOn})
+local := accounts.NewLocal(m)
+
+a, err := local.SignIn(ctx, login, password, ip)      // ErrWrong, ErrTooMany, ErrWaiting, ErrOff
+a, err = local.Register(ctx, login, password, ip)     // waits for an admin
+a, err = local.FromSSO(ctx, subject, login, name, role) // at the SSO callback
+err = local.StartGate(ctx)                            // the first admin, while there is no other way in; again after SSO is turned off
+
+// Or let it serve /sign-in, /register and /setup itself; the app draws the page and starts the session:
+mux.Handle("/", local.Gated(local.Pages(accounts.PagesConfig{Render: draw, Start: startSession, SSOPath: "/auth/login"}), isHealthz))
+```
