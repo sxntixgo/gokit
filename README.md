@@ -190,6 +190,9 @@ if r.Method == http.MethodPost {
 // mgr.Test(ctx, issuer) discovers without saving — wire it to a "check" button.
 ```
 
+An app with a JSON API gets those requests ready-made: `mgr.Handler(actor)` answers `GET` and
+`PUT` on one path and `POST` on `…/test`. It checks no permission: mount it behind the admin guard.
+
 Every successful save audits one `sso.settings.changed` event whose `Detail["fields"]` lists
 the field *names* that changed — no value ever reaches the trail, only booleans and names
 there or in `View`. The client secret is sealed at rest by the Sealer (AES-256-GCM under a key
