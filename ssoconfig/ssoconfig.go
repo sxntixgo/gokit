@@ -1,8 +1,8 @@
 // Package ssoconfig manages the SSO settings an admin edits inside the app:
 // which OIDC issuer to use, which client, what the login button says. The
 // alternative — SSO fixed in environment variables, so changing it means a
-// redeploy — is exactly what this package replaces; both keep working, and
-// when the environment configures an issuer it wins over whatever is stored.
+// redeploy — is exactly what this package replaces. Both keep working: the
+// environment's settings are the start, used until an admin saves in the app.
 //
 // The app provides a Store (ssoconfig/sqlsso for SQL databases); the Manager
 // keeps everything in memory on top of it:
@@ -58,16 +58,11 @@ const maxButtonLabelLen = 64
 
 var defaultScopes = []string{"openid", "email", "profile"}
 
-// ErrManagedByEnv refuses Update when SSO comes from environment variables:
-// the file or platform config wins, and saving to the database would just
-// confuse the next reader about which value is live.
-var ErrManagedByEnv = errors.New("ssoconfig: SSO is managed by the environment; change its configuration instead")
-
 // Source says where the effective settings come from.
 type Source string
 
 const (
-	SourceEnv Source = "env" // Config.Env set an issuer; it wins over the Store
+	SourceEnv Source = "env" // Config.Env set an issuer and nobody saved in the app yet
 	SourceApp Source = "app" // live settings are the stored ones
 	SourceOff Source = "off" // nothing configured yet: SSO hidden, form empty
 )
@@ -115,7 +110,7 @@ type Store interface {
 // highlight it. The message never quotes values — one of them may be the
 // client secret.
 type ValidationError struct {
-	Field  string // "issuer", "client_id", "client_secret", "button_label" or "scopes"
+	Field  string // "issuer", "client_id", "client_secret", "button_label", "scopes" or "enabled"
 	Reason string
 }
 
@@ -156,10 +151,17 @@ type Patch struct {
 type Config struct {
 	Store Store
 	// Env holds SSO configured through environment variables (env.Load or
-	// flags). When its Issuer is not empty it wins: Source reports "env" and
-	// Update refuses, so the admin screen shows reality instead of dead
-	// inputs.
+	// flags). It is used until an admin saves in the app: that save starts from
+	// these values (the client secret included) and wins from then on. It is
+	// also what the app falls back to when the stored secret cannot be opened.
 	Env Settings
+	// EnvOnly ignores what is stored, at start. It is the way back in for an app
+	// whose only door is SSO, after a save that locked everybody out: start once
+	// with it, save working settings, and start without it again.
+	EnvOnly bool
+	// Required says SSO is the only way to sign in: Update refuses to turn it
+	// off.
+	Required bool
 	// RedirectURL is this app's OIDC callback, reported in View for the
 	// operator to paste into the IdP.
 	RedirectURL string
@@ -179,12 +181,11 @@ type Config struct {
 // for concurrent use: Provider/View/ButtonLabel are atomic loads an HTTP
 // handler may call at any rate while Update saves elsewhere.
 type Manager struct {
-	env          Settings // as configured; may be empty
-	managedByEnv bool
-	redirectURL  string
-	sink         audit.Sink
-	httpClient   *http.Client
-	now          func() time.Time
+	required    bool
+	redirectURL string
+	sink        audit.Sink
+	httpClient  *http.Client
+	now         func() time.Time
 
 	store Store
 
@@ -194,6 +195,7 @@ type Manager struct {
 	// never see half an update.
 	cur              atomic.Pointer[Settings]
 	provider         atomic.Pointer[oidc.Provider] // nil while disabled
+	fromEnv          atomic.Bool                   // live settings are Config.Env's; cleared by a save
 	secretUnreadable atomic.Bool                   // the stored secret failed to open at New; cleared by a save with a new secret
 }
 
@@ -201,9 +203,10 @@ type Manager struct {
 // the provider built if SSO is enabled — without any network call, so a down
 // IdP never blocks startup. A Store failure propagates: starting with SSO
 // is fatal, except ErrSealed (the app secret changed, so the stored client
-// secret cannot be opened): then the app must still start — password sign-in
-// is how an admin gets in to fix SSO — so SSO starts off and View reports
-// SecretUnreadable until an Update supplies a new client secret.
+// secret cannot be opened): then the app must still start, so an admin can get
+// in to fix SSO — with Env's settings when there are some, else with SSO off
+// and password sign-in. View reports SecretUnreadable until an Update supplies
+// a new client secret.
 func New(ctx context.Context, cfg Config) (*Manager, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("ssoconfig: Config.Store is required")
@@ -213,26 +216,27 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 		now = time.Now
 	}
 	m := &Manager{
-		env: cfg.Env.clone(), managedByEnv: cfg.Env.Issuer != "",
-		redirectURL: cfg.RedirectURL, sink: cfg.Audit, httpClient: cfg.HTTPClient, now: now,
-		store: cfg.Store,
+		required: cfg.Required, redirectURL: cfg.RedirectURL, sink: cfg.Audit,
+		httpClient: cfg.HTTPClient, now: now, store: cfg.Store,
 	}
 
-	settings := m.env
-	if !m.managedByEnv {
-		stored, found, err := cfg.Store.Load(ctx)
+	settings, found := cfg.Env, false
+	if !cfg.EnvOnly {
+		stored, ok, err := cfg.Store.Load(ctx)
 		switch {
-		case errors.Is(err, ErrSealed) && found:
-			stored.Enabled, stored.ClientSecret = false, "" // off until the secret is re-entered
+		case errors.Is(err, ErrSealed) && ok:
+			slog.Warn("ssoconfig: stored client secret unreadable (app secret changed?); an admin has to re-enter it", "err", err)
 			m.secretUnreadable.Store(true)
-			slog.Warn("ssoconfig: stored client secret unreadable (app secret changed?); SSO is off until an admin re-enters it", "err", err)
+			stored.Enabled, stored.ClientSecret = false, "" // off until the secret is re-entered
+			ok = cfg.Env.Issuer == ""                       // the environment's settings still work
 		case err != nil:
 			return nil, fmt.Errorf("ssoconfig: loading SSO settings: %w", err)
 		}
-		if found {
-			settings = stored
+		if ok {
+			settings, found = stored, true
 		}
 	}
+	m.fromEnv.Store(!found && cfg.Env.Issuer != "")
 	settings = settings.clone()
 	m.cur.Store(&settings)
 	if settings.Enabled {
@@ -260,7 +264,7 @@ func (m *Manager) View() View {
 	s := *m.cur.Load()
 	src := SourceApp
 	switch {
-	case m.managedByEnv:
+	case m.fromEnv.Load():
 		src = SourceEnv
 	case s.isZero():
 		src = SourceOff
@@ -282,15 +286,16 @@ func (m *Manager) View() View {
 // actorID is whoever pressed save; it lands in the audit event and in
 // Settings.UpdatedBy. Update never fails because of the Sink (audit.Activity).
 func (m *Manager) Update(ctx context.Context, actorID string, patch Patch) (View, error) {
-	if m.managedByEnv {
-		return View{}, ErrManagedByEnv
-	}
 	// An explicit "" secret is refused before anything else touches it: it
 	// would otherwise look like "no change" on an empty store and like a
 	// silent clear on a filled one. Clearing SSO means disabling it.
 	if patch.ClientSecret != nil && *patch.ClientSecret == "" {
 		return View{}, &ValidationError{Field: "client_secret",
 			Reason: "cannot be set to empty; leave it unset to keep the stored secret"}
+	}
+	if m.required && patch.Enabled != nil && !*patch.Enabled {
+		return View{}, &ValidationError{Field: "enabled",
+			Reason: "cannot be turned off; it is the only way to sign in"}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -330,6 +335,7 @@ func (m *Manager) Update(ctx context.Context, actorID string, patch Patch) (View
 	}
 
 	m.cur.Store(&next)
+	m.fromEnv.Store(false)
 	if patch.ClientSecret != nil {
 		m.secretUnreadable.Store(false)
 	}

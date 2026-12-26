@@ -190,13 +190,14 @@ func TestSaveStampsAuthorAndTime(t *testing.T) {
 	}
 }
 
-func TestEnvWins(t *testing.T) {
-	env := ssoconfig.Settings{Enabled: true, Issuer: "https://idp.env", ClientID: "env-app", ClientSecret: "env-secret"}
-	app := &memStore{}
-	sink := &recSink{}
-	m, err := ssoconfig.New(context.Background(), ssoconfig.Config{
-		Store: app, Env: env, RedirectURL: "https://app/cb", Audit: sink,
-	})
+func envSettings() ssoconfig.Settings {
+	return ssoconfig.Settings{Enabled: true, Issuer: "https://idp.env", ClientID: "env-app", ClientSecret: "env-secret"}
+}
+
+func TestEnvIsUsedUntilASave(t *testing.T) {
+	store := &memStore{}
+	cfg := ssoconfig.Config{Store: store, Env: envSettings(), RedirectURL: "https://app/cb"}
+	m, err := ssoconfig.New(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,14 +209,61 @@ func TestEnvWins(t *testing.T) {
 		t.Error("enabled env settings must build a provider")
 	}
 
-	if _, err := m.Update(context.Background(), "admin", ssoconfig.Patch{ButtonLabel: ptr("Nope")}); !errors.Is(err, ssoconfig.ErrManagedByEnv) {
-		t.Errorf("Update under env management = %v, want ErrManagedByEnv", err)
+	v, err = m.Update(context.Background(), "admin", ssoconfig.Patch{ButtonLabel: ptr("Sign in")})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if n, _ := app.state(); n != 0 {
-		t.Errorf("env-managed Update must not save; store got %d saves", n)
+	if v.Source != "app" || v.Issuer != "https://idp.env" || !v.HasSecret || v.ButtonLabel != "Sign in" {
+		t.Errorf("View after a save = %+v, want the app's settings, based on env", v)
 	}
-	if len(sink.all()) != 0 {
-		t.Error("a refused env-managed update must not be audited")
+
+	again, err := ssoconfig.New(context.Background(), cfg) // a restart: the save wins
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := again.View(); v.Source != "app" || v.ButtonLabel != "Sign in" || !v.HasSecret {
+		t.Errorf("View after a restart = %+v, want the saved settings", v)
+	}
+
+	cfg.EnvOnly = true
+	back, err := ssoconfig.New(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := back.View(); v.Source != "env" || v.ButtonLabel == "Sign in" {
+		t.Errorf("View with EnvOnly = %+v, want the env settings", v)
+	}
+}
+
+func TestUnreadableSecretFallsBackToEnv(t *testing.T) {
+	m, err := ssoconfig.New(context.Background(), ssoconfig.Config{Store: sealedStore{}, Env: envSettings()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := m.View(); v.Source != "env" || !v.Enabled || !v.SecretUnreadable || m.Provider() == nil {
+		t.Errorf("View = %+v, want working env settings and SecretUnreadable", v)
+	}
+}
+
+type sealedStore struct{}
+
+func (sealedStore) Load(context.Context) (ssoconfig.Settings, bool, error) {
+	return ssoconfig.Settings{Enabled: true, Issuer: "https://idp.app", ClientID: "app"}, true, ssoconfig.ErrSealed
+}
+func (sealedStore) Save(context.Context, ssoconfig.Settings) error { return nil }
+
+func TestRequiredCannotBeTurnedOff(t *testing.T) {
+	store := &memStore{}
+	m, err := ssoconfig.New(context.Background(), ssoconfig.Config{Store: store, Env: envSettings(), Required: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ve *ssoconfig.ValidationError
+	if _, err := m.Update(context.Background(), "admin", ssoconfig.Patch{Enabled: ptr(false)}); !errors.As(err, &ve) || ve.Field != "enabled" {
+		t.Errorf("turning required SSO off = %v, want a ValidationError for enabled", err)
+	}
+	if n, _ := store.state(); n != 0 || m.Provider() == nil {
+		t.Error("a refused save must change nothing")
 	}
 }
 
