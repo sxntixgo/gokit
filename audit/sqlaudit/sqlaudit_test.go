@@ -406,3 +406,43 @@ func TestDeleteBefore(t *testing.T) {
 		t.Error("a failing DELETE must surface as an error")
 	}
 }
+
+func TestListSQL(t *testing.T) {
+	ctx := context.Background()
+	since := time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC)
+	until := since.Add(time.Hour)
+	full := audit.Filter{UserID: "u1", Types: []string{audit.SignInFailed, audit.ActivityType},
+		Since: since, Until: until, Limit: 51, Offset: 100}
+
+	for _, tc := range []struct {
+		name  string
+		d     sqlstore.Dialect
+		f     audit.Filter
+		query string
+		args  []driver.Value
+	}{
+		{"nothing", sqlstore.SQLite, audit.Filter{}, "FROM trail ORDER BY time DESC", nil},
+		{"sqlite full", sqlstore.SQLite, full,
+			"FROM trail WHERE user_id = ? AND type IN (?, ?) AND time >= ? AND time < ? ORDER BY time DESC LIMIT ? OFFSET ?",
+			[]driver.Value{"u1", audit.SignInFailed, audit.ActivityType, since.Unix(), until.Unix(), int64(51), int64(100)}},
+		{"postgres full", sqlstore.Postgres, full,
+			"FROM trail WHERE user_id = $1 AND type IN ($2, $3) AND time >= $4 AND time < $5 ORDER BY time DESC LIMIT $6 OFFSET $7",
+			[]driver.Value{"u1", audit.SignInFailed, audit.ActivityType, since, until, int64(51), int64(100)}},
+		{"sqlite offset only", sqlstore.SQLite, audit.Filter{Offset: 5},
+			"FROM trail ORDER BY time DESC LIMIT -1 OFFSET ?", []driver.Value{int64(5)}},
+		{"postgres offset only", sqlstore.Postgres, audit.Filter{Offset: 5},
+			"FROM trail ORDER BY time DESC LIMIT ALL OFFSET $1", []driver.Value{int64(5)}},
+	} {
+		db, f := newDB(t)
+		if _, err := sqlaudit.New(db, tc.d, "trail").List(ctx, tc.f); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		c := f.lastCall(t)
+		if !strings.HasSuffix(c.query, tc.query) || !strings.HasPrefix(c.query, "SELECT time, type,") {
+			t.Errorf("%s: query %q, want it to end %q", tc.name, c.query, tc.query)
+		}
+		if fmt.Sprint(c.args) != fmt.Sprint(tc.args) {
+			t.Errorf("%s: args %v, want %v", tc.name, c.args, tc.args)
+		}
+	}
+}

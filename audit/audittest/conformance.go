@@ -32,6 +32,9 @@ type Store interface {
 	// ListTarget answers "who changed task:123?": events recorded against
 	// that exact target, newest first.
 	ListTarget(ctx context.Context, target string, limit int) ([]audit.Event, error)
+	// List answers an activity screen: events matching the filter, newest
+	// first, with Limit and Offset for paging.
+	List(ctx context.Context, f audit.Filter) ([]audit.Event, error)
 	// DeleteBefore drops events older than t and reports how many went.
 	DeleteBefore(ctx context.Context, t time.Time) (int, error)
 }
@@ -270,6 +273,42 @@ func Conformance(t *testing.T, newStore func() Store) {
 		mustBe(t, "third DeleteBefore", err)
 		if n != 0 {
 			t.Errorf("DeleteBefore on an empty trail removed %d rows, want 0", n)
+		}
+	})
+
+	t.Run("List", func(t *testing.T) {
+		st := newStore()
+		for _, e := range []audit.Event{
+			ev("a1", func(e *audit.Event) { e.Time = at(1 * time.Second); e.UserID = "a" }),
+			ev("b2", func(e *audit.Event) { e.Time = at(2 * time.Second); e.UserID = "b"; e.Type = audit.SignInFailed }),
+			ev("a3", func(e *audit.Event) { e.Time = at(3 * time.Second); e.UserID = "a"; e.Type = audit.ActivityType }),
+			ev("b4", func(e *audit.Event) { e.Time = at(4 * time.Second); e.UserID = "b"; e.Type = audit.ActivityType }),
+			ev("a5", func(e *audit.Event) { e.Time = at(5 * time.Second); e.UserID = "a"; e.Type = audit.SignOut }),
+		} {
+			put(t, st, e)
+		}
+		for _, tc := range []struct {
+			name string
+			f    audit.Filter
+			want string
+		}{
+			{"everything", audit.Filter{}, "a5@example.com b4@example.com a3@example.com b2@example.com a1@example.com "},
+			{"user", audit.Filter{UserID: "a"}, "a5@example.com a3@example.com a1@example.com "},
+			{"types", audit.Filter{Types: []string{audit.ActivityType, audit.SignInFailed}}, "b4@example.com a3@example.com b2@example.com "},
+			{"since inclusive", audit.Filter{Since: at(4 * time.Second)}, "a5@example.com b4@example.com "},
+			{"until exclusive", audit.Filter{Until: at(2 * time.Second)}, "a1@example.com "},
+			{"window", audit.Filter{Since: at(2 * time.Second), Until: at(5 * time.Second)}, "b4@example.com a3@example.com b2@example.com "},
+			{"limit", audit.Filter{Limit: 2}, "a5@example.com b4@example.com "},
+			{"page 2", audit.Filter{Limit: 2, Offset: 2}, "a3@example.com b2@example.com "},
+			{"offset only", audit.Filter{Offset: 3}, "b2@example.com a1@example.com "},
+			{"all filters", audit.Filter{UserID: "b", Types: []string{audit.ActivityType}, Since: at(time.Second), Until: at(9 * time.Second), Limit: 5}, "b4@example.com "},
+			{"nothing", audit.Filter{UserID: "nobody"}, ""},
+		} {
+			got, err := st.List(ctx, tc.f)
+			mustBe(t, "List "+tc.name, err)
+			if logins(got) != tc.want {
+				t.Errorf("List %s = %q, want %q", tc.name, logins(got), tc.want)
+			}
 		}
 	})
 

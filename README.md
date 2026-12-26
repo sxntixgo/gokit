@@ -148,7 +148,18 @@ tr := sqlaudit.New(db, sqlstore.Postgres, "audit_log")   // same Dialect as sess
 
 recent := tr.ListUser(ctx, userID, []string{audit.SignInFailed}, 20) // newest first; types nil = all
 who   := tr.ListTarget(ctx, "task:123", 50)                          // who changed this?
+page  := tr.List(ctx, audit.Filter{Types: []string{audit.SignInFailed}, Since: dayAgo, Limit: 50}) // any mix of filters
 _, _ = tr.DeleteBefore(ctx, time.Now().AddDate(0, -6, 0))            // retention sweep (180 days is a sane default)
+```
+
+An admin's activity screen is one handler. It answers `GET ?user=&type=a,b&since=&until=&limit=&offset=`
+(RFC 3339 times, 50 per page, at most 200) with `{"events": [...], "more": bool, "until": "…"}`, newest
+first; send `until` back with the next offset so new events don't shift the pages. It checks no
+permission: mount it behind your admin guard and refuse API tokens there. `names` (may be nil) turns
+the page's user ids into display names.
+
+```go
+mux.Handle("GET /api/admin/activity", requireAdmin(audit.ListHandler(tr, userNames)))
 ```
 
 Writing your own sink against a database? `audittest.Conformance(t, newStore)` runs the

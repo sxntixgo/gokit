@@ -74,6 +74,20 @@ func (m *memStore) ListUser(ctx context.Context, userID string, types []string, 
 	return m.rows(want, limit), nil
 }
 
+func (m *memStore) List(ctx context.Context, f audit.Filter) ([]audit.Event, error) {
+	out := m.rows(func(e audit.Event) bool {
+		return (f.UserID == "" || e.UserID == f.UserID) &&
+			(len(f.Types) == 0 || contains(f.Types, e.Type)) &&
+			(f.Since.IsZero() || !e.Time.Before(f.Since)) &&
+			(f.Until.IsZero() || e.Time.Before(f.Until))
+	}, 0)
+	out = out[min(max(f.Offset, 0), len(out)):]
+	if f.Limit > 0 && len(out) > f.Limit {
+		out = out[:f.Limit]
+	}
+	return out, nil
+}
+
 func (m *memStore) ListTarget(ctx context.Context, target string, limit int) ([]audit.Event, error) {
 	return m.rows(func(e audit.Event) bool { return e.Target == target }, limit), nil
 }

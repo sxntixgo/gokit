@@ -18,6 +18,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/sxntixgo/gokit/audit"
@@ -181,6 +182,58 @@ func (s *Store) ListTarget(ctx context.Context, target string, limit int) ([]aud
 	if limit > 0 {
 		q += " LIMIT " + s.ph(2)
 		args = append(args, limit)
+	}
+	return s.query(ctx, q, args...)
+}
+
+// List answers an activity screen: events matching f, newest first. Paging
+// is Limit and Offset under a fixed f.Until (audit.ListHandler pins one), so
+// rows recorded meanwhile don't shift the pages.
+func (s *Store) List(ctx context.Context, f audit.Filter) ([]audit.Event, error) {
+	var (
+		where []string
+		args  []any
+	)
+	add := func(cond string, v any) {
+		args = append(args, v)
+		where = append(where, fmt.Sprintf(cond, s.ph(len(args))))
+	}
+	if f.UserID != "" {
+		add("user_id = %s", f.UserID)
+	}
+	if len(f.Types) > 0 {
+		ph := make([]string, len(f.Types))
+		for i, t := range f.Types {
+			args = append(args, t)
+			ph[i] = s.ph(len(args))
+		}
+		where = append(where, "type IN ("+strings.Join(ph, ", ")+")")
+	}
+	if !f.Since.IsZero() {
+		add("time >= %s", s.timeArg(f.Since))
+	}
+	if !f.Until.IsZero() {
+		add("time < %s", s.timeArg(f.Until))
+	}
+	q := fmt.Sprintf("SELECT %s FROM %s", columns, s.table)
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY time DESC"
+	if f.Limit > 0 {
+		args = append(args, f.Limit)
+		q += " LIMIT " + s.ph(len(args))
+	}
+	if f.Offset > 0 {
+		if f.Limit <= 0 { // SQLite wants a LIMIT before OFFSET; -1 / ALL mean none
+			if s.d == sqlstore.SQLite {
+				q += " LIMIT -1"
+			} else {
+				q += " LIMIT ALL"
+			}
+		}
+		args = append(args, f.Offset)
+		q += " OFFSET " + s.ph(len(args))
 	}
 	return s.query(ctx, q, args...)
 }
