@@ -11,10 +11,30 @@ apps used to copy by hand, so a fix (or a security review) happens once.
 | `ssoconfig` | SSO settings an admin edits in-app (issuer, client, button label) with the secret sealed at rest; `sqlsso` keeps them in Postgres/SQLite |
 | `accounts` | Users and admins, accounts that wait for an admin, the registration switch; `Local` adds passwords and `sqlaccounts` keeps them in SQLite |
 | `setup` | First-run onboarding: create the first local admin in the browser, guarded by a one-time code printed to the log |
+| `feedback` | The server side of an app's Feedback button: forwards what a signed-in person wrote, and up to three screenshots, to the todo app with the app's feedback-only key |
 | `healthcheck` | The `healthcheck` subcommand Docker runs inside the container |
 | `env` | Reading settings from the environment |
 
 Standard library only. Each app keeps its own sessions, users and migrations.
+
+## feedback — the Feedback button
+
+The browser posts `message`, `page` and up to three PNG/JPEG `pictures` (5 MB each) to the app;
+the handler checks them, adds who sent it, the app's name and version and the browser, and passes
+it on to a todo app's `POST /api/v1/feedback` with an API token that has only the
+`feedback:write` scope. The key stays on the server; the feedback becomes a task in the key
+owner's list named Feedback. `GET` answers `{"enabled": bool}` so the page knows whether to show
+the button, and one person may send 10 an hour (`PerHour`).
+
+```go
+mux.Handle("/api/feedback", requireSameOrigin(feedback.Handler(feedback.Config{
+    URL: os.Getenv("FEEDBACK_URL"), Key: os.Getenv("FEEDBACK_KEY"), App: "books", Version: version,
+    Who: func(r *http.Request) (string, bool) {
+        u, ok := currentUser(r)
+        return u.Name + " <" + u.Email + ">", ok
+    },
+})))
+```
 
 ## oidc — signing in with OpenID Connect
 
