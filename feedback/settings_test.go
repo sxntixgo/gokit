@@ -76,8 +76,8 @@ func TestNewManagerStartsFromWhatThereIs(t *testing.T) {
 		t.Fatalf("env without a key: %+v", v)
 	}
 
-	env := manager(t, &memStore{}, Settings{URL: "https://todo.example/api/v1/feedback", Key: "k1", Enabled: false}, nil)
-	if v := env.View(); !v.Enabled || v.Source != SourceEnv || !v.KeySet || v.UpdatedAt != nil {
+	env := manager(t, &memStore{}, Settings{URL: "https://todo.example/api/v1/feedback", Key: "k1", List: " Ideas ", Enabled: false}, nil)
+	if v := env.View(); !v.Enabled || v.Source != SourceEnv || !v.KeySet || v.UpdatedAt != nil || v.List != "Ideas" {
 		t.Fatalf("env with both: %+v", v)
 	}
 
@@ -116,6 +116,8 @@ func TestUpdateChecksSavesAndAudits(t *testing.T) {
 		{Patch{URL: ptr("https://%zz")}, "full address"},
 		{Patch{Key: ptr("two words")}, "API key"},
 		{Patch{Key: ptr(strings.Repeat("k", 501))}, "API key"},
+		{Patch{List: ptr(strings.Repeat("l", MaxListName+1))}, "list name"},
+		{Patch{List: ptr("two\nlines")}, "list name"},
 		{Patch{Enabled: ptr(true)}, "address"},
 		{Patch{Enabled: ptr(true), URL: ptr("https://todo.example/api/v1/feedback")}, "API key"},
 	} {
@@ -129,17 +131,17 @@ func TestUpdateChecksSavesAndAudits(t *testing.T) {
 		t.Fatal("a refused save stored or audited something")
 	}
 
-	v, err := m.Update(ctx, "admin", Patch{Enabled: ptr(true), URL: ptr(" http://todo-backend-go:8000/api/v1/feedback "), Key: ptr(" todo_pat_1 ")})
+	v, err := m.Update(ctx, "admin", Patch{Enabled: ptr(true), URL: ptr(" http://todo-backend-go:8000/api/v1/feedback "), Key: ptr(" todo_pat_1 "), List: ptr(" Bugs ")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !v.Enabled || !v.KeySet || v.Source != SourceApp || v.UpdatedBy != "admin" || !v.UpdatedAt.Equal(fixed) {
 		t.Fatalf("after saving: %+v", v)
 	}
-	if store.st.Key != "todo_pat_1" || store.st.URL != "http://todo-backend-go:8000/api/v1/feedback" {
+	if store.st.Key != "todo_pat_1" || store.st.URL != "http://todo-backend-go:8000/api/v1/feedback" || store.st.List != "Bugs" || v.List != "Bugs" {
 		t.Fatalf("stored: %+v", store.st)
 	}
-	if got := sink.events[0]; got.Type != "feedback.settings.changed" || got.UserID != "admin" || got.Detail["fields"] != "url,key,enabled" {
+	if got := sink.events[0]; got.Type != "feedback.settings.changed" || got.UserID != "admin" || got.Detail["fields"] != "url,key,list,enabled" {
 		t.Fatalf("audit: %+v", got)
 	}
 	if b, _ := json.Marshal(v); strings.Contains(string(b), "todo_pat_1") {
@@ -268,13 +270,23 @@ func TestHandlerFollowsTheLiveSettings(t *testing.T) {
 	if got := fake.got[0]; got.auth != "Bearer todo_pat_live" || len(got.files) != 1 || got.fields["message"] != "The button is cut off" {
 		t.Fatalf("forwarded: %+v", got)
 	}
+	if _, ok := fake.got[0].fields["list"]; ok {
+		t.Fatal("no list set, yet one was sent")
+	}
+	if _, err := m.Update(ctx, "a1", Patch{List: ptr("Bugs")}); err != nil {
+		t.Fatal(err)
+	}
+	b, ct = body()
+	if code, _ := do(h, "POST", "ada", b, ct); code != http.StatusCreated || fake.got[1].fields["list"] != "Bugs" {
+		t.Fatalf("the list did not go along: %d %+v", code, fake.got[1].fields)
+	}
 
 	// Switched off: refused at once, with the address and key still stored.
 	if _, err := m.Update(ctx, "a1", Patch{Enabled: ptr(false)}); err != nil {
 		t.Fatal(err)
 	}
 	b, ct = body()
-	if code, _ := do(h, "POST", "ada", b, ct); code != http.StatusNotFound || len(fake.got) != 1 {
+	if code, _ := do(h, "POST", "ada", b, ct); code != http.StatusNotFound || len(fake.got) != 2 {
 		t.Fatalf("sent after switching off: %d", code)
 	}
 }

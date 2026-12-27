@@ -128,6 +128,15 @@ func TestSchema(t *testing.T) {
 	}
 }
 
+func TestAddList(t *testing.T) {
+	if got := AddList("feedback_settings"); got != "ALTER TABLE feedback_settings ADD COLUMN list text NOT NULL DEFAULT '';" {
+		t.Fatal(got)
+	}
+	if !strings.Contains(Schema(sqlstore.SQLite, "fs"), "list text NOT NULL DEFAULT ''") {
+		t.Fatal("Schema has no list column")
+	}
+}
+
 func TestUnsafeNamesAndMissingSealerPanic(t *testing.T) {
 	for _, name := range []string{"", "Feedback", "1st", "a;drop", strings.Repeat("a", 64)} {
 		func() {
@@ -157,7 +166,7 @@ func TestSaveSealsAndLoadOpens(t *testing.T) {
 			t.Fatalf("empty table: %v %v", found, err)
 		}
 		at := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
-		in := feedback.Settings{Enabled: true, URL: "https://todo.example/api/v1/feedback", Key: "todo_pat_secret", UpdatedAt: at, UpdatedBy: "u1"}
+		in := feedback.Settings{Enabled: true, URL: "https://todo.example/api/v1/feedback", Key: "todo_pat_secret", List: "Ideas", UpdatedAt: at, UpdatedBy: "u1"}
 		if err := s.Save(ctx, in); err != nil {
 			t.Fatal(err)
 		}
@@ -165,10 +174,10 @@ func TestSaveSealsAndLoadOpens(t *testing.T) {
 			t.Fatalf("the key is stored as %v", tb.row[2])
 		}
 		if d == sqlstore.SQLite {
-			if tb.row[3] != at.Unix() || !strings.Contains(tb.queries[len(tb.queries)-1], "VALUES (?, ?, ?, ?, ?, 1)") {
-				t.Fatalf("SQLite: %v %q", tb.row[3], tb.queries)
+			if tb.row[4] != at.Unix() || !strings.Contains(tb.queries[len(tb.queries)-1], "VALUES (?, ?, ?, ?, ?, ?, 1)") {
+				t.Fatalf("SQLite: %v %q", tb.row[4], tb.queries)
 			}
-		} else if !strings.Contains(tb.queries[len(tb.queries)-1], "VALUES ($1, $2, $3, $4, $5, 1) ON CONFLICT(id)") {
+		} else if !strings.Contains(tb.queries[len(tb.queries)-1], "VALUES ($1, $2, $3, $4, $5, $6, 1) ON CONFLICT(id)") {
 			t.Fatalf("Postgres: %q", tb.queries)
 		}
 		out, found, err := s.Load(ctx)
@@ -212,7 +221,7 @@ func TestFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	tb.execErr = nil
-	tb.row = []driver.Value{true, "u", nil, "yesterday", ""}
+	tb.row = []driver.Value{true, "u", nil, "", "yesterday", ""}
 	if _, _, err := s.Load(ctx); err == nil || !strings.Contains(err.Error(), "as a time") {
 		t.Fatal(err)
 	}

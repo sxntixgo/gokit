@@ -23,7 +23,7 @@ The browser posts `message`, `page` and up to three PNG/JPEG `pictures` (5 MB ea
 the handler checks them, adds who sent it, the app's name and version and the browser, and passes
 it on to a todo app's `POST /api/v1/feedback` with an API token that has only the
 `feedback:write` scope. The key stays on the server; the feedback becomes a task in the key
-owner's list named Feedback. `GET` answers `{"enabled": bool}` so the page knows whether to show
+owner's list named `List` (Feedback when empty), or in the one list the key is limited to in todo. `GET` answers `{"enabled": bool}` so the page knows whether to show
 the button, and one person may send 10 an hour (`PerHour`).
 
 ```go
@@ -38,15 +38,17 @@ mux.Handle("/api/feedback", requireSameOrigin(feedback.Handler(feedback.Config{
 
 ### Settings in the app
 
-An admin sets the address, the key and an On/Off switch in the app (Settings, Feedback); the
-environment is only the start. `sqlfeedback` keeps them in one row, the key sealed with the app's
-secret. Off is enforced by the handler, not only by hiding the button.
+An admin sets the address, the key, the receiving list and an On/Off switch in the app (Settings,
+Feedback); the environment (`FEEDBACK_URL`, `FEEDBACK_KEY`, `FEEDBACK_LIST`) is only the start. `sqlfeedback` keeps them in one row, the key sealed with the app's
+secret. Off is enforced by the handler, not only by hiding the button. A table made before the
+list column needs `sqlfeedback.AddList(table)` in a migration.
 
 ```go
 db.ExecContext(ctx, sqlfeedback.Schema(sqlstore.Postgres, "feedback_settings")) // in a migration
 mgr, err := feedback.NewManager(ctx, feedback.ManagerConfig{
     Store: sqlfeedback.New(db, sqlstore.Postgres, "feedback_settings", sealer),
-    Env:   feedback.Settings{URL: os.Getenv("FEEDBACK_URL"), Key: os.Getenv("FEEDBACK_KEY")},
+    Env: feedback.Settings{URL: os.Getenv("FEEDBACK_URL"), Key: os.Getenv("FEEDBACK_KEY"),
+        List: os.Getenv("FEEDBACK_LIST")},
     Audit: sink, // one feedback.settings.changed event per save, field names only
 })
 mux.Handle("/api/feedback", feedback.Handler(feedback.Config{Settings: mgr.Current, App: "books", Who: who}))

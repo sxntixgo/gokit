@@ -4,6 +4,9 @@
 // database dump holds no usable key:
 //
 //	db.ExecContext(ctx, sqlfeedback.Schema(sqlstore.Postgres, "feedback_settings")) // in a migration
+//
+// A table made before the list column (gokit a5543a2) needs AddList's statement in a migration.
+//
 //	store := sqlfeedback.New(db, sqlstore.Postgres, "feedback_settings", sealer)
 //	mgr, err := feedback.NewManager(ctx, feedback.ManagerConfig{Store: store, Env: env})
 package sqlfeedback
@@ -20,7 +23,7 @@ import (
 	"github.com/sxntixgo/gokit/ssoconfig"
 )
 
-const columns = "enabled, url, key_sealed, updated_at, updated_by"
+const columns = "enabled, url, key_sealed, list, updated_at, updated_by"
 
 // The CHECK keeps it one row: these are settings, not records.
 const schema = `CREATE TABLE IF NOT EXISTS %s (
@@ -28,6 +31,7 @@ const schema = `CREATE TABLE IF NOT EXISTS %s (
 	enabled boolean NOT NULL DEFAULT false,
 	url text NOT NULL DEFAULT '',
 	key_sealed text,
+	list text NOT NULL DEFAULT '',
 	updated_at %s NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	updated_by text NOT NULL DEFAULT ''
 );`
@@ -53,6 +57,13 @@ func Schema(d sqlstore.Dialect, table string) string {
 		ts = "INTEGER"
 	}
 	return fmt.Sprintf(schema, table, ts)
+}
+
+// AddList returns the statement that adds the list column to a table Schema made before it had
+// one, for the app's next migration. It is the same for Postgres and SQLite.
+func AddList(table string) string {
+	checkTable(table)
+	return fmt.Sprintf("ALTER TABLE %s ADD COLUMN list text NOT NULL DEFAULT '';", table)
 }
 
 // Store is a feedback.Store over a SQL table; safe for concurrent use.
@@ -81,10 +92,10 @@ func New(db *sql.DB, d sqlstore.Dialect, table string, sealer *ssoconfig.Sealer)
 	return &Store{
 		db: db, d: d, sealer: sealer,
 		load: fmt.Sprintf("SELECT %s FROM %s WHERE id = 1", columns, table),
-		save: fmt.Sprintf("INSERT INTO %s (%s, id) VALUES (%s, %s, %s, %s, %s, 1) ON CONFLICT(id) DO UPDATE SET "+
-			"enabled = EXCLUDED.enabled, url = EXCLUDED.url, key_sealed = EXCLUDED.key_sealed, "+
+		save: fmt.Sprintf("INSERT INTO %s (%s, id) VALUES (%s, %s, %s, %s, %s, %s, 1) ON CONFLICT(id) DO UPDATE SET "+
+			"enabled = EXCLUDED.enabled, url = EXCLUDED.url, key_sealed = EXCLUDED.key_sealed, list = EXCLUDED.list, "+
 			"updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by",
-			table, columns, ph(1), ph(2), ph(3), ph(4), ph(5)),
+			table, columns, ph(1), ph(2), ph(3), ph(4), ph(5), ph(6)),
 	}
 }
 
@@ -96,7 +107,7 @@ func (s *Store) Load(ctx context.Context) (feedback.Settings, bool, error) {
 		sealed sql.NullString
 		at     any
 	)
-	err := s.db.QueryRowContext(ctx, s.load).Scan(&st.Enabled, &st.URL, &sealed, &at, &st.UpdatedBy)
+	err := s.db.QueryRowContext(ctx, s.load).Scan(&st.Enabled, &st.URL, &sealed, &st.List, &at, &st.UpdatedBy)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return feedback.Settings{}, false, nil
@@ -130,7 +141,7 @@ func (s *Store) Save(ctx context.Context, st feedback.Settings) error {
 	if s.d == sqlstore.SQLite {
 		at = st.UpdatedAt.Unix()
 	}
-	if _, err := s.db.ExecContext(ctx, s.save, st.Enabled, st.URL, sealed, at, st.UpdatedBy); err != nil {
+	if _, err := s.db.ExecContext(ctx, s.save, st.Enabled, st.URL, sealed, st.List, at, st.UpdatedBy); err != nil {
 		return fmt.Errorf("sqlfeedback: saving: %w", err)
 	}
 	return nil

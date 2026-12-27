@@ -1,12 +1,14 @@
 package feedback
 
 // Settings an admin edits in the app (Settings, Feedback): where feedback goes, with which key, and
-// whether the feature is on at all. The environment (FEEDBACK_URL, FEEDBACK_KEY) is only the start,
+// whether the feature is on at all, and which todo list receives it. The environment (FEEDBACK_URL,
+// FEEDBACK_KEY, FEEDBACK_LIST) is only the start,
 // used until an admin saves in the app.
 //
 //	store := sqlfeedback.New(db, sqlstore.Postgres, "feedback_settings", sealer)
 //	mgr, err := feedback.NewManager(ctx, feedback.ManagerConfig{
-//	    Store: store, Env: feedback.Settings{URL: os.Getenv("FEEDBACK_URL"), Key: os.Getenv("FEEDBACK_KEY")},
+//	    Store: store, Env: feedback.Settings{URL: os.Getenv("FEEDBACK_URL"), Key: os.Getenv("FEEDBACK_KEY"),
+//	        List: os.Getenv("FEEDBACK_LIST")},
 //	    Audit: sink,
 //	})
 //	send := feedback.Handler(feedback.Config{Settings: mgr.Current, App: "books", Who: who})
@@ -27,15 +29,19 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sxntixgo/gokit/audit"
 )
 
 // Settings is one complete configuration. Key is plaintext here; a Store seals it underneath.
 type Settings struct {
-	Enabled   bool
-	URL       string // the todo app's feedback endpoint, ending in /api/v1/feedback
-	Key       string // an API token with only the feedback:write scope
+	Enabled bool
+	URL     string // the todo app's feedback endpoint, ending in /api/v1/feedback
+	Key     string // an API token with only the feedback:write scope
+	// List names the todo list that receives it; empty means the list named Feedback. A key
+	// limited to one list in todo sends there whatever this says.
+	List      string
 	UpdatedAt time.Time
 	UpdatedBy string
 }
@@ -68,6 +74,7 @@ type View struct {
 	Enabled bool   `json:"enabled"`
 	URL     string `json:"url"`
 	KeySet  bool   `json:"key_set"`
+	List    string `json:"list"`
 	// KeyUnreadable: a key is stored but can't be opened (the app secret changed).
 	KeyUnreadable bool       `json:"key_unreadable,omitempty"`
 	Source        Source     `json:"source"`
@@ -80,7 +87,11 @@ type Patch struct {
 	Enabled *bool   `json:"enabled"`
 	URL     *string `json:"url"`
 	Key     *string `json:"key"`
+	List    *string `json:"list"`
 }
+
+// MaxListName is the longest list name Patch.List takes, as todo's list names.
+const MaxListName = 100
 
 // ValidationError is a refusal to save, in a sentence for the admin.
 type ValidationError struct{ Msg string }
@@ -90,7 +101,8 @@ func (e *ValidationError) Error() string { return e.Msg }
 // ManagerConfig sets up a Manager. Store is required.
 type ManagerConfig struct {
 	Store Store
-	// Env is the start: FEEDBACK_URL and FEEDBACK_KEY. Enabled is ignored: both set means on.
+	// Env is the start: FEEDBACK_URL, FEEDBACK_KEY and FEEDBACK_LIST. Enabled is ignored: URL and
+	// Key both set means on.
 	Env Settings
 	// Audit gets one "feedback.settings.changed" event per save, with the changed field names only.
 	Audit audit.Sink
@@ -133,7 +145,8 @@ func NewManager(ctx context.Context, cfg ManagerConfig) (*Manager, error) {
 		m.cur.Store(&stored)
 		m.source.Store(SourceApp)
 	default:
-		env := Settings{URL: strings.TrimSpace(cfg.Env.URL), Key: strings.TrimSpace(cfg.Env.Key)}
+		env := Settings{URL: strings.TrimSpace(cfg.Env.URL), Key: strings.TrimSpace(cfg.Env.Key),
+			List: strings.TrimSpace(cfg.Env.List)}
 		env.Enabled = env.URL != "" && env.Key != ""
 		m.cur.Store(&env)
 		if env.Enabled {
@@ -151,7 +164,7 @@ func (m *Manager) Current() Settings { return *m.cur.Load() }
 // View is the live settings without the key.
 func (m *Manager) View() View {
 	s := m.Current()
-	v := View{Enabled: s.Enabled, URL: s.URL, KeySet: s.Key != "", KeyUnreadable: m.unreadable.Load(),
+	v := View{Enabled: s.Enabled, URL: s.URL, KeySet: s.Key != "", List: s.List, KeyUnreadable: m.unreadable.Load(),
 		Source: m.source.Load().(Source), UpdatedBy: s.UpdatedBy}
 	if !s.UpdatedAt.IsZero() {
 		t := s.UpdatedAt.UTC()
@@ -187,6 +200,16 @@ func (m *Manager) Update(ctx context.Context, by string, p Patch) (View, error) 
 		if k != cur.Key || m.unreadable.Load() {
 			next.Key = k
 			changed = append(changed, "key")
+		}
+	}
+	if p.List != nil {
+		l := strings.TrimSpace(*p.List)
+		if strings.ContainsAny(l, "\r\n\t") || utf8.RuneCountInString(l) > MaxListName {
+			return View{}, &ValidationError{fmt.Sprintf("Enter a list name of at most %d characters, on one line.", MaxListName)}
+		}
+		if l != cur.List {
+			next.List = l
+			changed = append(changed, "list")
 		}
 	}
 	if p.Enabled != nil && *p.Enabled != cur.Enabled {

@@ -1,7 +1,8 @@
 // Package feedback is the server side of an app's Feedback button: the browser posts what the
 // person wrote (and up to three screenshots) to the app, and Handler forwards it to a todo app's
 // POST /api/v1/feedback with this app's feedback-only key, so the key never reaches the browser.
-// What arrives there becomes a task in the key owner's list named Feedback.
+// What arrives there becomes a task in the key owner's list named List (Feedback when empty), or
+// in the one list the key is limited to.
 //
 //	h := feedback.Handler(feedback.Config{
 //	    URL: os.Getenv("FEEDBACK_URL"), Key: os.Getenv("FEEDBACK_KEY"), App: "books", Version: version,
@@ -45,6 +46,7 @@ type Config struct {
 	Settings func() Settings
 	URL      string // the todo app's feedback endpoint, ending in /api/v1/feedback
 	Key      string // an API token with only the feedback:write scope
+	List     string // optional: the todo list that receives it (default: the list named Feedback)
 	App      string // how this app is named in the task title: lowercase, e.g. "books"
 	Version  string // optional: the build, shown in the task
 	// Who names the signed-in person for the task ("Name <email>"); ok=false means not signed
@@ -76,9 +78,9 @@ func Handler(cfg Config) http.Handler {
 		cfg := cfg // this request's view of the settings
 		if cfg.Settings != nil {
 			live := cfg.Settings()
-			cfg.URL, cfg.Key = "", ""
+			cfg.URL, cfg.Key, cfg.List = "", "", ""
 			if live.usable() {
-				cfg.URL, cfg.Key = live.URL, live.Key
+				cfg.URL, cfg.Key, cfg.List = live.URL, live.Key, live.List
 			}
 		}
 		enabled := cfg.URL != "" && cfg.Key != "" && cfg.App != "" && cfg.Who != nil
@@ -169,7 +171,7 @@ func send(r *http.Request, cfg Config, who string, form *multipart.Form) error {
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	fields := [][2]string{
-		{"app", cfg.App}, {"version", cfg.Version}, {"sender", who},
+		{"app", cfg.App}, {"version", cfg.Version}, {"sender", who}, {"list", strings.TrimSpace(cfg.List)},
 		{"message", strings.TrimSpace(first(form.Value["message"]))},
 		{"page", clip(strings.TrimSpace(first(form.Value["page"])), 500)},
 		{"browser", clip(r.UserAgent(), 300)},
