@@ -11,7 +11,7 @@ apps used to copy by hand, so a fix (or a security review) happens once.
 | `ssoconfig` | SSO settings an admin edits in-app (issuer, client, button label) with the secret sealed at rest; `sqlsso` keeps them in Postgres/SQLite |
 | `accounts` | Users and admins, accounts that wait for an admin, the registration switch; `Local` adds passwords and `sqlaccounts` keeps them in SQLite |
 | `setup` | First-run onboarding: create the first local admin in the browser, guarded by a one-time code printed to the log |
-| `feedback` | The server side of an app's Feedback button: forwards what a signed-in person wrote, and up to three screenshots, to the todo app with the app's feedback-only key |
+| `feedback` | The server side of an app's Feedback button: forwards what a signed-in person wrote, and up to three screenshots, to the todo app with the app's feedback-only key; `Manager` and `sqlfeedback` keep the address, key and On/Off switch an admin sets in the app |
 | `healthcheck` | The `healthcheck` subcommand Docker runs inside the container |
 | `env` | Reading settings from the environment |
 
@@ -34,6 +34,23 @@ mux.Handle("/api/feedback", requireSameOrigin(feedback.Handler(feedback.Config{
         return u.Name + " <" + u.Email + ">", ok
     },
 })))
+```
+
+### Settings in the app
+
+An admin sets the address, the key and an On/Off switch in the app (Settings, Feedback); the
+environment is only the start. `sqlfeedback` keeps them in one row, the key sealed with the app's
+secret. Off is enforced by the handler, not only by hiding the button.
+
+```go
+db.ExecContext(ctx, sqlfeedback.Schema(sqlstore.Postgres, "feedback_settings")) // in a migration
+mgr, err := feedback.NewManager(ctx, feedback.ManagerConfig{
+    Store: sqlfeedback.New(db, sqlstore.Postgres, "feedback_settings", sealer),
+    Env:   feedback.Settings{URL: os.Getenv("FEEDBACK_URL"), Key: os.Getenv("FEEDBACK_KEY")},
+    Audit: sink, // one feedback.settings.changed event per save, field names only
+})
+mux.Handle("/api/feedback", feedback.Handler(feedback.Config{Settings: mgr.Current, App: "books", Who: who}))
+mux.Handle("/api/admin/feedback", feedback.AdminHandler(mgr, adminID)) // GET the view, PUT a Patch
 ```
 
 ## oidc — signing in with OpenID Connect

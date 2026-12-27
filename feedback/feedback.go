@@ -37,12 +37,16 @@ const (
 	maxBody         = MaxPictures*MaxPictureBytes + 1<<20
 )
 
-// Config sets up Handler. URL, Key, App and Who are required for it to send anything.
+// Config sets up Handler. App and Who are required for it to send anything, and either Settings
+// or URL and Key.
 type Config struct {
-	URL     string // the todo app's feedback endpoint, ending in /api/v1/feedback
-	Key     string // an API token with only the feedback:write scope
-	App     string // how this app is named in the task title: lowercase, e.g. "books"
-	Version string // optional: the build, shown in the task
+	// Settings, when set, is read on every request (Manager.Current): the admin's switch, address
+	// and key apply at once, and URL and Key below are ignored.
+	Settings func() Settings
+	URL      string // the todo app's feedback endpoint, ending in /api/v1/feedback
+	Key      string // an API token with only the feedback:write scope
+	App      string // how this app is named in the task title: lowercase, e.g. "books"
+	Version  string // optional: the build, shown in the task
 	// Who names the signed-in person for the task ("Name <email>"); ok=false means not signed
 	// in, which is a 401.
 	Who func(r *http.Request) (who string, ok bool)
@@ -67,9 +71,17 @@ func Handler(cfg Config) http.Handler {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	enabled := cfg.URL != "" && cfg.Key != "" && cfg.App != "" && cfg.Who != nil
 	lim := &limiter{perHour: cfg.PerHour, seen: map[string][]time.Time{}}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cfg := cfg // this request's view of the settings
+		if cfg.Settings != nil {
+			live := cfg.Settings()
+			cfg.URL, cfg.Key = "", ""
+			if live.usable() {
+				cfg.URL, cfg.Key = live.URL, live.Key
+			}
+		}
+		enabled := cfg.URL != "" && cfg.Key != "" && cfg.App != "" && cfg.Who != nil
 		switch {
 		case r.Method == http.MethodGet || r.Method == http.MethodHead:
 			reply(w, http.StatusOK, map[string]bool{"enabled": enabled})
