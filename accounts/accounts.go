@@ -48,7 +48,8 @@ const (
 // Account is one person as the admin's screen shows them.
 type Account struct {
 	ID      string    `json:"id"`
-	Login   string    `json:"login"` // what they sign in with: a user name or an e-mail address
+	Login   string    `json:"login"`           // what they sign in with: a user name or an e-mail address
+	Email   string    `json:"email,omitempty"` // verified by the identity provider; "" when it never gave one
 	Name    string    `json:"name,omitempty"`
 	Role    Role      `json:"role"`
 	Status  Status    `json:"status"`

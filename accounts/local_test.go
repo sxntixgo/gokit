@@ -19,9 +19,11 @@ func TestMain(m *testing.M) {
 
 // table is the smallest LocalStore; accountstest.Memory would import this package back.
 type table struct {
-	rows   map[string]Account
-	hashes map[string]string
-	closed bool
+	rows     map[string]Account
+	hashes   map[string]string
+	subjects map[string]string
+	closed   bool
+	linkErr  error // what Link returns, when set
 }
 
 func (s *table) List(context.Context) (list []Account, _ error) {
@@ -68,6 +70,44 @@ func (s *table) Create(ctx context.Context, a Account, hash string) error {
 }
 func (s *table) CreateFirstAdmin(ctx context.Context, a Account, hash string) error {
 	return s.Create(ctx, a, hash)
+}
+func (s *table) BySubject(ctx context.Context, subject string) (Account, error) {
+	if id, ok := s.subjects[subject]; ok {
+		return s.Get(ctx, id)
+	}
+	return Account{}, ErrNotFound
+}
+func (s *table) ByEmail(_ context.Context, email string) (Account, error) {
+	for _, a := range s.rows {
+		if email != "" && a.Email == email {
+			return a, nil
+		}
+	}
+	return Account{}, ErrNotFound
+}
+func (s *table) Link(_ context.Context, subject, id, email string) error {
+	if s.linkErr != nil {
+		return s.linkErr
+	}
+	a, ok := s.rows[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if s.subjects == nil {
+		s.subjects = map[string]string{}
+	}
+	s.subjects[subject] = id
+	if email != "" {
+		for oid, o := range s.rows {
+			if o.Email == email {
+				o.Email = ""
+				s.rows[oid] = o
+			}
+		}
+		a.Email = email
+	}
+	s.rows[id] = a
+	return nil
 }
 
 func newLocal() (*Local, *table, *bool, *time.Time) {
@@ -159,7 +199,7 @@ func TestFromSSO(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := l.FromSSO(ctx, "sub-1", "Sam", "Sam S", User)
+	a, err := l.FromSSO(ctx, SSOUser{Subject: "sub-1", Login: "Sam", Name: "Sam S"}, User)
 	if err != nil || a.ID != "sub-1" || a.Login != "sam" || !a.SSO || a.Status != Active {
 		t.Fatalf("first sign-in = %+v, %v", a, err)
 	}
@@ -169,23 +209,90 @@ func TestFromSSO(t *testing.T) {
 	if _, err := l.SignIn(ctx, "sam", good, "ip"); !errors.Is(err, ErrWrong) {
 		t.Errorf("the waiting account's password opens the SSO one: %v", err)
 	}
-	if a, err := l.FromSSO(ctx, "sub-1", "sam", "", Admin); err != nil || a.Role != Admin || store.rows["sub-1"].Role != Admin {
+	if a, err := l.FromSSO(ctx, SSOUser{Subject: "sub-1", Login: "sam", Name: ""}, Admin); err != nil || a.Role != Admin || store.rows["sub-1"].Role != Admin {
 		t.Errorf("a new group = %+v, %v", a, err)
 	}
-	if a, err := l.FromSSO(ctx, "sub-1", "sam", "", "teacher"); err != nil || a.Role != User {
+	if a, err := l.FromSSO(ctx, SSOUser{Subject: "sub-1", Login: "sam", Name: ""}, "teacher"); err != nil || a.Role != User {
 		t.Errorf("an unknown role = %+v, %v; want a user", a, err)
 	}
 	_ = store.SetStatus(ctx, "sub-1", Off)
-	if _, err := l.FromSSO(ctx, "sub-1", "sam", "", User); !errors.Is(err, ErrOff) {
+	if _, err := l.FromSSO(ctx, SSOUser{Subject: "sub-1", Login: "sam", Name: ""}, User); !errors.Is(err, ErrOff) {
 		t.Errorf("turned off = %v; want ErrOff", err)
 	}
 	active, _ := l.Register(ctx, "uma", good, "ip")
 	_ = store.SetStatus(ctx, active.ID, Active)
-	if a, err := l.FromSSO(ctx, "sub-2", "uma", "", User); err != nil || a.Login != "sub-2" || store.rows[active.ID].Login != "uma" {
+	if a, err := l.FromSSO(ctx, SSOUser{Subject: "sub-2", Login: "uma", Name: ""}, User); err != nil || a.Login != "sub-2" || store.rows[active.ID].Login != "uma" {
 		t.Errorf("a name in use = %+v, %v; the password account keeps it", a, err)
 	}
-	if a, err := l.FromSSO(ctx, "sub-3", "", "", User); err != nil || a.Login != "sub-3" {
+	if a, err := l.FromSSO(ctx, SSOUser{Subject: "sub-3", Login: "", Name: ""}, User); err != nil || a.Login != "sub-3" {
 		t.Errorf("no name = %+v, %v", a, err)
+	}
+}
+
+func TestFromSSOLinksByVerifiedEmail(t *testing.T) {
+	ctx := context.Background()
+	l, store, _, _ := newLocal()
+
+	// An account from before links were kept: its id is the old provider's subject.
+	_ = store.Create(ctx, Account{ID: "old-sub", Login: "sam", Role: User, Status: Active, SSO: true}, "")
+	a, err := l.FromSSO(ctx, SSOUser{Subject: "old-sub", Email: "Sam@Example.com", Login: "sam"}, User)
+	if err != nil || a.ID != "old-sub" || a.Email != "sam@example.com" || store.subjects["old-sub"] != "old-sub" {
+		t.Fatalf("old account = %+v, %v; want it linked, with its e-mail recorded", a, err)
+	}
+	// A new provider: another subject, the same verified e-mail, the same account.
+	a, err = l.FromSSO(ctx, SSOUser{Subject: "new-sub", Email: "sam@example.com", Login: "samuel"}, Admin)
+	if err != nil || a.ID != "old-sub" || a.Login != "sam" || a.Role != Admin || store.subjects["new-sub"] != "old-sub" {
+		t.Fatalf("new provider = %+v, %v; want the same account, now admin", a, err)
+	}
+	if len(store.rows) != 1 {
+		t.Errorf("%d accounts; want 1", len(store.rows))
+	}
+	// Signing in again changes nothing.
+	if a, err := l.FromSSO(ctx, SSOUser{Subject: "new-sub", Email: "sam@example.com"}, Admin); err != nil || a.ID != "old-sub" {
+		t.Errorf("again = %+v, %v", a, err)
+	}
+
+	// A user name never matches: same login, no e-mail, another subject → a new account.
+	a, err = l.FromSSO(ctx, SSOUser{Subject: "other-sub", Login: "sam"}, User)
+	if err != nil || a.ID != "other-sub" || a.Login != "other-sub" {
+		t.Errorf("same user name = %+v, %v; want a new account under its subject", a, err)
+	}
+
+	// A registration nobody accepted is never somebody's account, even with the e-mail.
+	_ = store.Create(ctx, Account{ID: "local-w", Login: "wes", Email: "wes@example.com", Status: Waiting}, "h")
+	if a, err := l.FromSSO(ctx, SSOUser{Subject: "wes-sub", Email: "wes@example.com", Login: "wes"}, User); err != nil || a.ID != "wes-sub" {
+		t.Errorf("waiting = %+v, %v; want a new account", a, err)
+	}
+	if _, ok := store.rows["local-w"]; ok {
+		t.Error("the waiting registration under the same login is still there")
+	}
+
+	// A turned-off account stays off whichever way it is found.
+	_ = store.SetStatus(ctx, "old-sub", Off)
+	if _, err := l.FromSSO(ctx, SSOUser{Subject: "third-sub", Email: "sam@example.com"}, User); !errors.Is(err, ErrOff) {
+		t.Errorf("off, by e-mail = %v; want ErrOff", err)
+	}
+
+	// The e-mail follows the provider: given to another account now, the old one loses it.
+	_ = store.SetStatus(ctx, "old-sub", Active)
+	if _, err := l.FromSSO(ctx, SSOUser{Subject: "other-sub", Email: "sam@example.com"}, User); err != nil {
+		t.Fatal(err)
+	}
+	if store.rows["old-sub"].Email != "" || store.rows["other-sub"].Email != "sam@example.com" {
+		t.Errorf("e-mails = %q, %q", store.rows["old-sub"].Email, store.rows["other-sub"].Email)
+	}
+}
+
+func TestFromSSOStoreErrors(t *testing.T) {
+	ctx := context.Background()
+	l, store, _, _ := newLocal()
+	store.linkErr = errors.New("disk full")
+	if _, err := l.FromSSO(ctx, SSOUser{Subject: "s1", Email: "a@example.com"}, User); err == nil {
+		t.Error("a new account whose link failed signed in")
+	}
+	_ = store.Create(ctx, Account{ID: "s2", Login: "b", Status: Active, SSO: true}, "")
+	if _, err := l.FromSSO(ctx, SSOUser{Subject: "s2", Email: "b@example.com"}, User); err == nil {
+		t.Error("an account whose link failed signed in")
 	}
 }
 

@@ -129,6 +129,48 @@ func LocalConformance(t *testing.T, newStore func(t *testing.T) accounts.LocalSt
 			t.Errorf("the first account's hash is now %q", hash)
 		}
 	})
+	t.Run("links subjects and keeps the verified e-mail", func(t *testing.T) {
+		s := newStore(t)
+		must(t, s.Create(ctx, admin, "hash-1"))
+		other := waiting
+		other.Status = accounts.Active
+		must(t, s.Create(ctx, other, "hash-2"))
+		if _, err := s.BySubject(ctx, "sub-1"); !errors.Is(err, accounts.ErrNotFound) {
+			t.Errorf("unknown subject = %v; want ErrNotFound", err)
+		}
+		if _, err := s.ByEmail(ctx, ""); !errors.Is(err, accounts.ErrNotFound) {
+			t.Errorf("no e-mail = %v; want ErrNotFound", err)
+		}
+		if err := s.Link(ctx, "sub-1", "nobody", ""); !errors.Is(err, accounts.ErrNotFound) {
+			t.Errorf("link to nobody = %v; want ErrNotFound", err)
+		}
+		must(t, s.Link(ctx, "sub-1", admin.ID, "ada@example.com"))
+		must(t, s.Link(ctx, "sub-2", admin.ID, "")) // a second subject; the e-mail stays
+		for _, sub := range []string{"sub-1", "sub-2"} {
+			if a, err := s.BySubject(ctx, sub); err != nil || a.ID != admin.ID || a.Email != "ada@example.com" {
+				t.Errorf("BySubject(%s) = %+v, %v", sub, a, err)
+			}
+		}
+		if a, err := s.ByEmail(ctx, "ada@example.com"); err != nil || a.ID != admin.ID {
+			t.Errorf("ByEmail = %+v, %v", a, err)
+		}
+		// The subject and the e-mail move to the other account.
+		must(t, s.Link(ctx, "sub-1", other.ID, "ada@example.com"))
+		if a, err := s.BySubject(ctx, "sub-1"); err != nil || a.ID != other.ID {
+			t.Errorf("moved subject = %+v, %v", a, err)
+		}
+		if a, _ := s.Get(ctx, admin.ID); a.Email != "" {
+			t.Errorf("the first account kept the e-mail %q", a.Email)
+		}
+		// Deleting the account deletes its links.
+		must(t, s.Delete(ctx, other.ID))
+		if _, err := s.BySubject(ctx, "sub-1"); !errors.Is(err, accounts.ErrNotFound) {
+			t.Errorf("subject of a deleted account = %v; want ErrNotFound", err)
+		}
+		if a, err := s.BySubject(ctx, "sub-2"); err != nil || a.ID != admin.ID {
+			t.Errorf("the other account's subject = %+v, %v", a, err)
+		}
+	})
 	t.Run("makes one first admin", func(t *testing.T) {
 		s := newStore(t)
 		sso := accounts.Account{ID: "sub", Login: "sam", Role: accounts.Admin, Status: accounts.Active, SSO: true, Created: born}

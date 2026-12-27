@@ -356,15 +356,20 @@ Nobody changes their own account there, so an active admin always remains.
 An app that kept no passwords uses `sqlaccounts` for the table and `Local` for the rest:
 
 ```go
-db.Exec(sqlaccounts.Schema("accounts")) // in a migration
+db.Exec(sqlaccounts.Schema("accounts"))    // in a migration
+db.Exec(sqlaccounts.SchemaSSO("accounts")) // in the next one: verified e-mails and linked subjects
 m := accounts.New(accounts.Config{Store: sqlaccounts.New(db, "accounts"), SSO: ssoIsOn})
 local := accounts.NewLocal(m)
 
 a, err := local.SignIn(ctx, login, password, ip)      // ErrWrong, ErrTooMany, ErrWaiting, ErrOff
 a, err = local.Register(ctx, login, password, ip)     // waits for an admin
-a, err = local.FromSSO(ctx, subject, login, name, role) // at the SSO callback
+a, err = local.FromSSO(ctx, accounts.SSOUser{Subject: sub, Email: verifiedEmail, Login: login, Name: name}, role) // at the SSO callback
 err = local.StartGate(ctx)                            // the first admin, while there is no other way in; again after SSO is turned off
 
 // Or let it serve /sign-in, /register and /setup itself; the app draws the page and starts the session:
 mux.Handle("/", local.Gated(local.Pages(accounts.PagesConfig{Render: draw, Start: startSession, SSOPath: "/auth/login"}), isHealthz))
 ```
+
+At the SSO callback the account is the one the subject is linked to, else the one with that
+**verified** e-mail (so a new identity provider, or the person made again there, finds the same
+account), else a new one. A user name never matches. Use `a.ID`, not the subject, as the person's key.

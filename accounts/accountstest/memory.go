@@ -12,9 +12,10 @@ import (
 
 // Memory is an accounts.LocalStore in memory, for tests. Its zero value is empty.
 type Memory struct {
-	mu     sync.Mutex
-	rows   []row
-	closed bool
+	mu       sync.Mutex
+	rows     []row
+	subjects map[string]string // subject → account id
+	closed   bool
 	// Fail, when set, is what every call returns.
 	Fail error
 }
@@ -83,7 +84,51 @@ func (m *Memory) SetStatus(_ context.Context, id string, status accounts.Status)
 
 // Delete implements accounts.Store.
 func (m *Memory) Delete(_ context.Context, id string) error {
-	return m.find(byID(id), func(*row) bool { return false })
+	return m.find(byID(id), func(*row) bool {
+		for s, owner := range m.subjects {
+			if owner == id {
+				delete(m.subjects, s)
+			}
+		}
+		return false
+	})
+}
+
+// BySubject implements accounts.LocalStore.
+func (m *Memory) BySubject(_ context.Context, subject string) (a accounts.Account, err error) {
+	m.mu.Lock()
+	id, ok := m.subjects[subject]
+	m.mu.Unlock()
+	if !ok && m.Fail == nil {
+		return a, accounts.ErrNotFound
+	}
+	err = m.find(byID(id), func(r *row) bool { a = r.Account; return true })
+	return a, err
+}
+
+// ByEmail implements accounts.LocalStore.
+func (m *Memory) ByEmail(_ context.Context, email string) (a accounts.Account, err error) {
+	err = m.find(func(r row) bool { return email != "" && r.Email == email }, func(r *row) bool { a = r.Account; return true })
+	return a, err
+}
+
+// Link implements accounts.LocalStore.
+func (m *Memory) Link(_ context.Context, subject, id, email string) error {
+	return m.find(byID(id), func(r *row) bool {
+		if m.subjects == nil {
+			m.subjects = map[string]string{}
+		}
+		m.subjects[subject] = id
+		if email != "" {
+			for i := range m.rows {
+				if m.rows[i].Email == email {
+					m.rows[i].Email = ""
+				}
+			}
+			r.Email = email
+		}
+		return true
+	})
 }
 
 // Create implements accounts.LocalStore.

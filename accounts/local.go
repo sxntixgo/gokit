@@ -45,6 +45,24 @@ type LocalStore interface {
 	// CreateFirstAdmin is Create, in one transaction that first checks that there
 	// is no active admin with a password; it returns setup.ErrDone when there is.
 	CreateFirstAdmin(ctx context.Context, a Account, hash string) error
+	// BySubject finds the account an identity provider's subject is linked to, or
+	// returns ErrNotFound.
+	BySubject(ctx context.Context, subject string) (Account, error)
+	// ByEmail finds the account whose verified e-mail this is (lower-case), or
+	// returns ErrNotFound.
+	ByEmail(ctx context.Context, email string) (Account, error)
+	// Link ties subject to account id (moving it from any other account) and,
+	// unless email is "", records it as that account's verified e-mail (taking it
+	// from any other). ErrNotFound when there is no such account.
+	Link(ctx context.Context, subject, id, email string) error
+}
+
+// SSOUser is who the identity provider says signed in.
+type SSOUser struct {
+	Subject string // the provider's id for them: "sub"
+	Email   string // only an address the provider verified (oidc.VerifiedEmail), else ""
+	Login   string // the user name to give a new account; the subject when ""
+	Name    string
 }
 
 // Local signs people in with a user name and a password, for apps that kept no
@@ -152,46 +170,91 @@ func (l *Local) Setup() setup.Config {
 	}
 }
 
-// FromSSO is the account of somebody the identity provider let in, as role:
-// made at their first sign-in, and updated to that role at every one. id is the
-// provider's subject. It returns ErrOff when an admin turned the account off.
-// A registration that still waits under the same login gives way to it: nobody
-// ever used it, and its password must not open the new account.
-func (l *Local) FromSSO(ctx context.Context, id, login, name string, role Role) (Account, error) {
+// FromSSO is the account of somebody the identity provider let in, as role, and
+// updated to that role at every sign-in. It is, in this order: the account the
+// subject is linked to; the one whose id is the subject (accounts made before
+// links were kept); the one with u.Email, which the subject is linked to from now
+// on, so a new provider (or the person made again there) finds the same account,
+// as long as it gives the same verified e-mail; or a new one, with the subject as
+// its id. A user name never matches. The verified e-mail is recorded at every
+// sign-in. It returns ErrOff when an admin turned the account off. A registration
+// that still waits under the same login gives way to a new account: nobody ever
+// used it, and its password must not open the new account.
+func (l *Local) FromSSO(ctx context.Context, u SSOUser, role Role) (Account, error) {
 	if role != Admin {
 		role = User
 	}
+	email := clean(u.Email)
 	l.m.mu.Lock()
 	defer l.m.mu.Unlock()
-	a, err := l.store.Get(ctx, id)
+	a, err := l.ssoAccount(ctx, u.Subject, email)
 	if err == nil {
+		if (email != "" && a.Email != email) || !a.linked {
+			if err := l.store.Link(ctx, u.Subject, a.ID, email); err != nil {
+				return Account{}, err
+			}
+			if email != "" {
+				a.Email = email
+			}
+		}
 		if a.Role != role {
-			if err := l.store.SetRole(ctx, id, role); err != nil {
+			if err := l.store.SetRole(ctx, a.ID, role); err != nil {
 				return Account{}, err
 			}
 			a.Role = role
 		}
-		return a, MaySignIn(a.Status)
+		return a.Account, MaySignIn(a.Status)
 	}
 	if !errors.Is(err, ErrNotFound) {
 		return Account{}, err
 	}
-	a = Account{ID: id, Login: clean(login), Name: name, Role: role, Status: Active, SSO: true, Created: l.now().UTC().Truncate(time.Second)}
-	if a.Login == "" {
-		a.Login = clean(id)
+	n := Account{ID: u.Subject, Login: clean(u.Login), Email: email, Name: u.Name, Role: role, Status: Active, SSO: true, Created: l.now().UTC().Truncate(time.Second)}
+	if n.Login == "" {
+		n.Login = clean(u.Subject)
 	}
+	if err := l.createSSO(ctx, &n); err != nil {
+		return Account{}, err
+	}
+	return n, l.store.Link(ctx, u.Subject, n.ID, email)
+}
+
+// found is an account FromSSO found, and whether its subject is linked to it already.
+type found struct {
+	Account
+	linked bool
+}
+
+func (l *Local) ssoAccount(ctx context.Context, subject, email string) (found, error) {
+	if a, err := l.store.BySubject(ctx, subject); !errors.Is(err, ErrNotFound) {
+		return found{a, true}, err
+	}
+	if a, err := l.store.Get(ctx, subject); !errors.Is(err, ErrNotFound) {
+		return found{a, false}, err
+	}
+	if email == "" {
+		return found{}, ErrNotFound
+	}
+	a, err := l.store.ByEmail(ctx, email)
+	if err == nil && a.Status == Waiting { // nobody accepted it: it can't be somebody's account yet
+		return found{}, ErrNotFound
+	}
+	return found{a, false}, err
+}
+
+// createSSO makes a, under its subject as login when a password account has its name.
+func (l *Local) createSSO(ctx context.Context, a *Account) error {
 	switch old, _, err := l.store.ByLogin(ctx, a.Login); {
 	case errors.Is(err, ErrNotFound):
 	case err != nil:
-		return Account{}, err
+		return err
 	case old.Status == Waiting:
 		if err := l.store.Delete(ctx, old.ID); err != nil {
-			return Account{}, err
+			return err
 		}
 	default: // a password account has that name; the provider's subject never clashes
-		a.Login = clean(id)
+		a.Login = clean(a.ID)
 	}
-	return a, l.store.Create(ctx, a, "")
+	return l.store.Create(ctx, *a, "")
 }
 
 func newAccount(login, password string, role Role, status Status, now time.Time) (Account, error) {

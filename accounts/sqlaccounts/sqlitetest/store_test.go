@@ -31,6 +31,9 @@ func TestConformance(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		if _, err := db.Exec(sqlaccounts.SchemaSSO("accounts")); err != nil {
+			t.Fatal(err)
+		}
 		return sqlaccounts.New(db, "accounts")
 	})
 }
@@ -58,6 +61,14 @@ func TestATableNameIsChecked(t *testing.T) {
 				}
 			}()
 			sqlaccounts.Schema(name)
+		}()
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("table %q was taken by SchemaSSO", name)
+				}
+			}()
+			sqlaccounts.SchemaSSO(name)
 		}()
 	}
 }
