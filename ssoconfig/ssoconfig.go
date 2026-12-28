@@ -60,6 +60,10 @@ const maxButtonLabelLen = 64
 // in profile and ignores a scope it has no mapping for), and the apps decide who may sign in by them.
 var defaultScopes = []string{"openid", "email", "profile", "groups"}
 
+// oldDefaultScopes is what a save stored before groups was added: such a row means "the default",
+// so it loads as today's default (else an app moved to Authelia sees no groups and refuses everyone).
+var oldDefaultScopes = []string{"openid", "email", "profile"}
+
 // Source says where the effective settings come from.
 type Source string
 
@@ -236,6 +240,9 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 		}
 		if ok {
 			settings, found = stored, true
+			if equalScopes(settings.Scopes, oldDefaultScopes) {
+				settings.Scopes = append([]string(nil), defaultScopes...)
+			}
 		}
 	}
 	m.fromEnv.Store(!found && cfg.Env.Issuer != "")

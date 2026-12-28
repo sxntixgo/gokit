@@ -569,3 +569,21 @@ func TestConcurrentProviderDuringUpdate(t *testing.T) {
 	close(stop)
 	wg.Wait() // go test -race is the actual assertion here
 }
+
+// A row saved before groups joined the default scopes loads as today's default; a list an admin
+// chose stays as it is.
+func TestStoredOldDefaultScopesLoadAsTodaysDefault(t *testing.T) {
+	for _, c := range []struct{ stored, want []string }{
+		{[]string{"openid", "email", "profile"}, []string{"openid", "email", "profile", "groups"}},
+		{[]string{"openid", "profile"}, []string{"openid", "profile"}},
+	} {
+		st := &memStore{found: true, loaded: ssoconfig.Settings{Issuer: "https://idp.example", ClientID: "app", Scopes: c.stored}}
+		m, err := ssoconfig.New(context.Background(), ssoconfig.Config{Store: st})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := m.View().Scopes; strings.Join(got, " ") != strings.Join(c.want, " ") {
+			t.Errorf("stored %v: View().Scopes = %v, want %v", c.stored, got, c.want)
+		}
+	}
+}
