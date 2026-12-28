@@ -49,7 +49,7 @@ type Config struct {
 	ClientID     string        //
 	ClientSecret string        // sent with HTTP Basic (client_secret_basic); empty for public clients
 	RedirectURL  string        // the app's callback URL, registered verbatim at the IdP
-	Scopes       []string      // default: openid email profile
+	Scopes       []string      // default: openid email profile groups
 	HTTPClient   *http.Client  // default: a client with a 10s timeout
 	CacheTTL     time.Duration // discovery + JWKS cache; default 1h
 }
@@ -105,7 +105,7 @@ type Provider struct {
 // until the provider is first used.
 func New(cfg Config) *Provider {
 	if len(cfg.Scopes) == 0 {
-		cfg.Scopes = []string{"openid", "email", "profile"}
+		cfg.Scopes = []string{"openid", "email", "profile", "groups"} // groups: see ssoconfig defaultScopes
 	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}

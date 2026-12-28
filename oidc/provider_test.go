@@ -147,7 +147,7 @@ func TestAuthCodeURL(t *testing.T) {
 		"response_type":         "code",
 		"client_id":             "app",
 		"redirect_uri":          "https://app.example.com/cb",
-		"scope":                 "openid email profile",
+		"scope":                 "openid email profile groups",
 		"state":                 flow.State,
 		"nonce":                 flow.Nonce,
 		"code_challenge":        PKCEChallenge(flow.Verifier),
@@ -256,7 +256,7 @@ func TestNewDefaults(t *testing.T) {
 	if p.cfg.HTTPClient == nil || p.cfg.HTTPClient.Timeout != 10*time.Second {
 		t.Error("HTTPClient must default to a 10s timeout")
 	}
-	if strings.Join(p.cfg.Scopes, " ") != "openid email profile" {
+	if strings.Join(p.cfg.Scopes, " ") != "openid email profile groups" {
 		t.Errorf("default scopes: got %v", p.cfg.Scopes)
 	}
 	if p.cfg.CacheTTL != time.Hour {

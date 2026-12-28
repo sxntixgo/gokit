@@ -56,7 +56,9 @@ const DefaultButtonLabel = "Continue with SSO"
 // validates is a label that stores without truncation.
 const maxButtonLabelLen = 64
 
-var defaultScopes = []string{"openid", "email", "profile"}
+// groups is asked for too: Authelia sends a person's groups only with that scope (Authentik puts them
+// in profile and ignores a scope it has no mapping for), and the apps decide who may sign in by them.
+var defaultScopes = []string{"openid", "email", "profile", "groups"}
 
 // Source says where the effective settings come from.
 type Source string
@@ -77,7 +79,7 @@ type Settings struct {
 	ClientID     string    `json:"client_id"`
 	ClientSecret string    `json:"-"` // never serialized: it is the credential
 	ButtonLabel  string    `json:"button_label"`
-	Scopes       []string  `json:"scopes,omitempty"` // empty means openid email profile
+	Scopes       []string  `json:"scopes,omitempty"` // empty means openid email profile groups
 	UpdatedAt    time.Time `json:"updated_at"`
 	UpdatedBy    string    `json:"updated_by"` // user id of whoever saved last
 }
