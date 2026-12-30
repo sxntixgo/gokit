@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -584,6 +585,34 @@ func TestStoredOldDefaultScopesLoadAsTodaysDefault(t *testing.T) {
 		}
 		if got := m.View().Scopes; strings.Join(got, " ") != strings.Join(c.want, " ") {
 			t.Errorf("stored %v: View().Scopes = %v, want %v", c.stored, got, c.want)
+		}
+	}
+}
+
+// NeedScopes are asked for whatever list was saved; with no NeedScopes the list is used as it is.
+func TestNeedScopesAreAlwaysAskedFor(t *testing.T) {
+	idp := goodIdP(t)
+	for _, c := range []struct {
+		stored, need []string
+		want         string
+	}{
+		{[]string{"openid", "profile", "email"}, []string{"email", "groups"}, "openid profile email groups"},
+		{[]string{"openid", "profile"}, []string{"email", "groups"}, "openid profile email groups"},
+		{nil, []string{"groups"}, "openid email profile groups"},
+		{[]string{"openid", "profile"}, nil, "openid profile"},
+	} {
+		st := &memStore{found: true, loaded: ssoconfig.Settings{Enabled: true, Issuer: idp.URL, ClientID: "app", ClientSecret: "s", Scopes: c.stored}}
+		m, err := ssoconfig.New(context.Background(), ssoconfig.Config{Store: st, RedirectURL: "https://app/cb", NeedScopes: c.need})
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := m.Provider().AuthCodeURL(context.Background(), oidc.Flow{State: "s", Nonce: "n", Verifier: strings.Repeat("v", 43)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, _ := url.Parse(u)
+		if got := parsed.Query().Get("scope"); got != c.want {
+			t.Errorf("stored %v, need %v: scope %q, want %q", c.stored, c.need, got, c.want)
 		}
 	}
 }

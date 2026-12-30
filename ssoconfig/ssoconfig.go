@@ -171,6 +171,10 @@ type Config struct {
 	// RedirectURL is this app's OIDC callback, reported in View for the
 	// operator to paste into the IdP.
 	RedirectURL string
+	// NeedScopes are asked for whatever the settings list (e.g. "email" to find
+	// people by their verified e-mail, "groups" to decide who may sign in): a
+	// list saved long ago, or typed by an admin, can't leave them out.
+	NeedScopes []string
 	// Audit receives one event per successful save (type
 	// "sso.settings.changed", Detail listing changed field names only). A nil
 	// Sink skips it; a failing one never fails a save (audit.Activity).
@@ -189,6 +193,7 @@ type Config struct {
 type Manager struct {
 	required    bool
 	redirectURL string
+	needScopes  []string
 	sink        audit.Sink
 	httpClient  *http.Client
 	now         func() time.Time
@@ -222,7 +227,7 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 		now = time.Now
 	}
 	m := &Manager{
-		required: cfg.Required, redirectURL: cfg.RedirectURL, sink: cfg.Audit,
+		required: cfg.Required, redirectURL: cfg.RedirectURL, needScopes: append([]string(nil), cfg.NeedScopes...), sink: cfg.Audit,
 		httpClient: cfg.HTTPClient, now: now, store: cfg.Store,
 	}
 
@@ -378,9 +383,27 @@ func (m *Manager) newProvider(s Settings) *oidc.Provider {
 		ClientID:     s.ClientID,
 		ClientSecret: s.ClientSecret,
 		RedirectURL:  m.redirectURL,
-		Scopes:       append([]string(nil), s.Scopes...),
+		Scopes:       m.scopes(s.Scopes),
 		HTTPClient:   m.httpClient,
 	})
+}
+
+// scopes is what the provider asks for: the settings' list (the default when empty) plus every
+// NeedScopes entry it lacks.
+func (m *Manager) scopes(list []string) []string {
+	if len(list) == 0 && len(m.needScopes) == 0 {
+		return nil // oidc's own default
+	}
+	if len(list) == 0 {
+		list = defaultScopes
+	}
+	out := append([]string(nil), list...)
+	for _, need := range m.needScopes {
+		if !containsStr(out, need) {
+			out = append(out, need)
+		}
+	}
+	return out
 }
 
 // apply copies patch onto s and returns the names of fields whose value
